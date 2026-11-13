@@ -825,3 +825,6 @@
 	       <&admac_ec_proxy 1>;
 	dma-names = "cout", "cin", "spkr", "sense", "hpai";
 };
+
+/* HDMI, through ATC3 and the on-board DP-to-HDMI converter */
+#include "t6050-j714s-hdmi.dtsi"
