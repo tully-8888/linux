@@ -5519,6 +5519,8 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
+	if (connected && poweroff_unplugged)
+		dcp_hdmi_hold_presents(dcp, "sink at boot");
 	if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
 		ret = dcp_dptx_connect(dcp, 0);
 		if (ret)
@@ -9269,6 +9271,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		ret = dcp_hdmi_init(dcp);
 		if (ret)
 			return ret;
+		/* See dcp_hdmi_hold_presents() */
+		dcp->hdmi_hold = dcp->hdmi_hpd &&
+				 of_device_is_compatible(dev->of_node, "apple,t6050-dcpext");
 		if (dcp->hdmi_hpd) {
 			int irq = gpiod_to_irq(dcp->hdmi_hpd);
 			if (irq < 0 && dcp->external_native) {

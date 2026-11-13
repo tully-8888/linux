@@ -1446,6 +1446,9 @@ struct apple_dcp {
 	struct delayed_work hdmi_recheck_wq;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
+	/* T6050 HDMI: complete flips locally until this time (jiffies), see iomfb.c */
+	unsigned long hdmi_hold_until;
+	bool hdmi_hold;
 
 	/*
 	 * Interrupts of a Thunderbolt DP tunnel's DP IN adapter, to pass to
@@ -1585,6 +1588,7 @@ void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
 void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
 void dcp_handle_hotplug_actions(struct apple_dcp *dcp, unsigned int action);
 bool dcp_external_hotplug(struct apple_dcp *dcp, bool connected);
+void dcp_hdmi_hold_presents(struct apple_dcp *dcp, const char *why);
 void dcp_announce_arm(struct apple_dcp *dcp);
 void dcp_announce_work(struct work_struct *work);
 void dcp_external_crtc_released(struct apple_dcp *dcp);

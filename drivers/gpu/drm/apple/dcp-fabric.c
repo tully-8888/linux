@@ -5942,6 +5942,7 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		return dcp_desktop_dp2hdmi_hpd(dcp);
 
+	dcp_hdmi_hold_presents(dcp, "HPD");
 	guard(mutex)(&dcp_typec_fabric_lock);
 	dcp_hdmi_update_locked(dcp);
 	/* The GPIO edge detector is off throughout an oneshot handler. */

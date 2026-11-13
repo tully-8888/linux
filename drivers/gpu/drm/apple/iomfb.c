@@ -5024,6 +5024,46 @@ failed:
 	schedule_work(&dcp->vblank_wq);
 }
 
+/*
+ * T6050 HDMI (J714s): a monitor that wakes up when the link comes up drops HPD
+ * about 2 s after the first mode set and raises it again. The firmware
+ * swallows presents while its controller is powered down ("swallowed swap ID
+ * n as fControllerPowerState is 0") without completing them, and one such
+ * present blocks the IOMFB queue until the transaction timeout marks the DCP
+ * crashed. While the output connects (sink at boot, power-on, HPD edge),
+ * complete its flips locally, as if the compositor were idle, so that the
+ * reconnect after the monitor's HPD cycle finds an empty queue.
+ */
+#define DCP_HDMI_HOLD_MS 8000
+
+static bool hdmi_hold_presents = true;
+module_param(hdmi_hold_presents, bool, 0644);
+MODULE_PARM_DESC(hdmi_hold_presents,
+		 "T6050 HDMI: complete flips locally while the output connects (default: true)");
+
+static bool dcp_hdmi_hold_applies(struct apple_dcp *dcp)
+{
+	return READ_ONCE(hdmi_hold_presents) && dcp->hdmi_hold &&
+	       !dcp->main_display && !READ_ONCE(dcp->active_typec_route);
+}
+
+void dcp_hdmi_hold_presents(struct apple_dcp *dcp, const char *why)
+{
+	if (!dcp_hdmi_hold_applies(dcp))
+		return;
+	WRITE_ONCE(dcp->hdmi_hold_until,
+		   (jiffies + msecs_to_jiffies(DCP_HDMI_HOLD_MS)) ?: 1);
+	dev_dbg(dcp->dev, "HDMI: completing flips locally for %u ms (%s)\n",
+		DCP_HDMI_HOLD_MS, why);
+}
+
+static bool dcp_hdmi_presents_held(struct apple_dcp *dcp)
+{
+	unsigned long until = READ_ONCE(dcp->hdmi_hold_until);
+
+	return until && dcp_hdmi_hold_applies(dcp) && time_before(jiffies, until);
+}
+
 void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct platform_device *pdev = to_apple_crtc(crtc)->dcp;
@@ -5055,6 +5095,11 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 			dcp_drm_crtc_error(to_apple_crtc(crtc), new, -EIO);
 		else
 			dcp_drm_crtc_vblank(to_apple_crtc(crtc));
+		return;
+	}
+
+	if (dcp_hdmi_presents_held(dcp)) {
+		dcp_drm_crtc_vblank(to_apple_crtc(crtc));
 		return;
 	}
 
