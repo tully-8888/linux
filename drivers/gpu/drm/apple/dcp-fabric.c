@@ -1434,19 +1434,39 @@ void dcp_fabric_hdmi_resume(struct apple_dcp *dcp)
 }
 
 /*
- * T6030 HDMI output: the ATC PHY that runs it as four-lane DP, and the
- * crossbar it goes through, are in power domains that system sleep may
+ * The fixed HDMI outputs whose PHY and crossbar sleep with their ATC power
+ * domain: the T6030 one, and the T6050 J714s one (dcpext3 through the atc3
+ * crossbar). On the T6050 the crossbar driver restores no route after a power
+ * loss (apple_dpxbar_resume() is T6030-only) and the H17P sleep path parks
+ * only Type-C routes (dcp_typec_route_park()), so after an s2idle the crossbar
+ * wakes with its select register cleared while the mux core still holds the
+ * selection: the next connect gets no AUX (link faults 22 and 24) until a
+ * reboot. The M1/M2 Pro HDMI ports keep their setup and are left alone.
+ */
+static bool dcp_fixed_hdmi_sleeps(struct apple_dcp *dcp)
+{
+	if (!dcp->fixed_phy || !dcp->hdmi_hpd)
+		return false;
+	return dcp->external_native ||
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+}
+
+/*
+ * T6030 and T6050 HDMI output: the ATC PHY that runs it as four-lane DP, and
+ * the crossbar it goes through, are in power domains that system sleep may
  * switch off, losing their setup, and the converter is powered through
  * GPIOs. Set them up again as probe did: converter power on, the PHY taken
- * out of DP and back into it, and the crossbar output selected again if the
- * HDMI route holds it. No HDMI link is up when this runs.
+ * out of DP and back into it where a Type-C mux manages it (T6030; the T6050
+ * DP-only PHY is started again by the next DPTX activation), and the crossbar
+ * output selected again if the HDMI route holds it. No HDMI link is up when
+ * this runs.
  */
 static void dcp_fixed_hdmi_reinit_locked(struct apple_dcp *dcp, const char *why)
 {
 	int ret = 0;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
-	if (!dcp->external_native || !dcp->fixed_phy || !dcp->hdmi_hpd)
+	if (!dcp_fixed_hdmi_sleeps(dcp))
 		return;
 	dev_info(dcp->dev, "HDMI: setting up the output again (%s)\n", why);
 	if (dcp->hdmi_pwren)

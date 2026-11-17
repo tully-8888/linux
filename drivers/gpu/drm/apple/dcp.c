@@ -12239,9 +12239,11 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp_is_external_h17p(dcp))
 		dcp_typec_route_unpark(dcp);
 	dcp_enable_typec_work(dcp);
-	/* The HDMI output's PHY and crossbar may have lost their setup in sleep. */
-	if (dcp->external_native)
-		dcp_fabric_hdmi_reinit(dcp, "after system sleep");
+	/*
+	 * The HDMI output's PHY and crossbar may have lost their setup in sleep
+	 * (T6030, T6050; a no-op elsewhere).
+	 */
+	dcp_fabric_hdmi_reinit(dcp, "after system sleep");
 	/* Before the HPD IRQ comes back: an edge from now on is replayed. */
 	if (dcp->hdmi_hpd_irq)
 		dcp_hdmi_unplugged_in_sleep(dcp);
