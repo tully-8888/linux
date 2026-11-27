@@ -507,6 +507,8 @@ ASAHI_TESTS = {
                                    'visit-contexts-includes-owed',
                                    'pass-started-includes-owed',
                                    'running-owner-includes-owed'), []),
+    'g17-render-depth-tests.py': [([], PASS)]
+        + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',
