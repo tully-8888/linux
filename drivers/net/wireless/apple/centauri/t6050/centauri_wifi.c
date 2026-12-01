@@ -1819,7 +1819,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	     (params->crypto.sae_pwd_len > SAE_PASSWORD_MAX_LEN ||
 	      params->crypto.n_ciphers_pairwise != 1 ||
 	      params->crypto.ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
-	      !group_cipher_ok(params->crypto.cipher_group))) {
+	      !group_cipher_ok(params->crypto.cipher_group)))) {
 		dev_dbg(dev, "connect refused: privacy %d, %d pairwise ciphers, first %08x, group %08x, %d AKMs, auth type %d, %zu bytes of elements\n",
 			params->privacy, params->crypto.n_ciphers_pairwise,
 			params->crypto.ciphers_pairwise[0],
