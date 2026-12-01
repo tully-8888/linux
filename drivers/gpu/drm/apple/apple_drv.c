@@ -34,6 +34,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
@@ -1173,10 +1174,7 @@ static int apple_atomic_check(struct drm_device *dev,
  * drawing; they keep the plain framebuffers, with no shadow copy and no
  * commit per console update.
  */
-static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
-					       struct drm_file *file,
-					       const struct drm_format_info *info,
-					       const struct drm_mode_fb_cmd2 *mode_cmd)
+static bool apple_fb_needs_dirty(struct drm_device *dev)
 {
 	struct drm_crtc *crtc;
 
@@ -1184,8 +1182,107 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 		/* The T8132 external CRTCs are not apple_crtcs. */
 		if (!t8132_ext_crtc(crtc) &&
 		    dcp_caches_scanout(to_apple_crtc(crtc)->dcp))
-			return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
+			return true;
 	}
+
+	return false;
+}
+
+static const struct drm_framebuffer_funcs apple_ix_fb_funcs = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+};
+
+static const struct drm_framebuffer_funcs apple_ix_fb_funcs_dirty = {
+	.destroy	= drm_gem_fb_destroy,
+	.create_handle	= drm_gem_fb_create_handle,
+	.dirty		= drm_atomic_helper_dirtyfb,
+};
+
+/*
+ * An Interchange surface is one GEM object holding each plane's tiles and
+ * metadata, and its pitches are nominal. The GEM helper would size every
+ * plane as height * pitch and reject an object that is exactly as large
+ * as the tiles. Check the object against the tiled layout instead.
+ */
+static struct drm_framebuffer *
+apple_fb_create_ix(struct drm_device *dev, struct drm_file *file,
+		   const struct drm_format_info *info,
+		   const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	struct drm_gem_object *obj;
+	struct drm_framebuffer *fb;
+	unsigned int i;
+	u64 end;
+	int ret;
+
+	if (!drm_any_plane_has_format(dev, mode_cmd->pixel_format,
+				      mode_cmd->modifier[0]))
+		return ERR_PTR(-EINVAL);
+
+	for (i = 0; i < info->num_planes; i++)
+		if (mode_cmd->modifier[i] != DRM_FORMAT_MOD_APPLE_INTERCHANGE ||
+		    mode_cmd->handles[i] != mode_cmd->handles[0])
+			return ERR_PTR(-EINVAL);
+
+	ret = apple_plane_fb_extent(info, mode_cmd, &end);
+	if (ret)
+		return ERR_PTR(ret);
+
+	/*
+	 * Look the handle up once: a handle closed and reused between two
+	 * lookups could give the planes different objects.
+	 */
+	obj = drm_gem_object_lookup(file, mode_cmd->handles[0]);
+	if (!obj)
+		return ERR_PTR(-ENOENT);
+	if (end > obj->size) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	fb = kzalloc_obj(*fb);
+	if (!fb) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+
+	/* One reference per plane, as drm_gem_fb_destroy() drops. */
+	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
+	fb->obj[0] = obj;
+	for (i = 1; i < info->num_planes; i++) {
+		drm_gem_object_get(obj);
+		fb->obj[i] = obj;
+	}
+
+	ret = drm_framebuffer_init(dev, fb, apple_fb_needs_dirty(dev) ?
+				   &apple_ix_fb_funcs_dirty :
+				   &apple_ix_fb_funcs);
+	if (ret) {
+		for (i = 1; i < info->num_planes; i++)
+			drm_gem_object_put(obj);
+		kfree(fb);
+		goto err_put;
+	}
+
+	return fb;
+
+err_put:
+	drm_gem_object_put(obj);
+	return ERR_PTR(ret);
+}
+
+static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
+					       struct drm_file *file,
+					       const struct drm_format_info *info,
+					       const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS &&
+	    mode_cmd->modifier[0] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
+		return apple_fb_create_ix(dev, file, info, mode_cmd);
+
+	if (apple_fb_needs_dirty(dev))
+		return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
 
 	return drm_gem_fb_create(dev, file, info, mode_cmd);
 }

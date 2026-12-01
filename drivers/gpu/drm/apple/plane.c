@@ -51,9 +51,20 @@ static int apple_plane_ix_bpp(const struct drm_format_info *fmt, u32 plane,
 	u32 block_pixels;
 
 	/*
-	 * P030/P230 pack three pixels per block. Neither an integer bpp
-	 * (which would be zero) nor a truncated bpp describes their tiles.
-	 * Keep these formats linear until their interchange packing is known.
+	 * Interchange P030 is the dense 10-bit 4:2:0 image AVD writes (V4L2
+	 * AX03, Apple's &xv0): 10 bits per Y element and 20 bits per CbCr
+	 * element without padding, so 1280 bytes per 32x32 Y tile and 640
+	 * bytes per 16x16 CbCr tile.
+	 */
+	if (fmt->format == DRM_FORMAT_P030) {
+		*bpp = plane ? 20 : 10;
+		return 0;
+	}
+
+	/*
+	 * P230 packs three pixels per block. Neither an integer bpp (which
+	 * would be zero) nor a truncated bpp describes its tiles. Keep it
+	 * linear until its interchange packing is known.
 	 */
 	if (!bw || !bh || check_mul_overflow(bw, bh, &block_pixels) || !bits ||
 	    bits % block_pixels)
@@ -149,6 +160,21 @@ static int apple_get_ix_layout(u32 width, u32 height,
 	return 0;
 }
 
+/*
+ * The format DCP is told about. Interchange P030 is x420 (the DCP format
+ * of P010) with dense compressed tiles, as Apple's &xv0 is the
+ * compressed-packed form of x420: send P010's format and elements.
+ */
+static const struct drm_format_info *
+apple_plane_dcp_format(const struct drm_framebuffer *fb)
+{
+	if (fb->format->format == DRM_FORMAT_P030 &&
+	    fb->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
+		return drm_format_info(DRM_FORMAT_P010);
+
+	return fb->format;
+}
+
 static bool apple_plane_element_geometry(struct drm_crtc *crtc)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
@@ -156,7 +182,95 @@ static bool apple_plane_element_geometry(struct drm_crtc *crtc)
 	return dcp_surface_element_geometry(dcp);
 }
 
-/* Use exactly the same geometry for admission and surface construction. */
+/*
+ * Lay out every plane relative to plane 0. Framebuffer creation, the
+ * atomic check and the surface update all use this, so admission and
+ * the surface DCP is given cannot disagree.
+ *
+ * Interchange planes ignore the pitches: their size comes from the
+ * tiles, and each plane is its data followed by its metadata. They must
+ * follow each other in plane order without overlap. *buf_size is the
+ * furthest plane end, which for packed linear planes is their sum.
+ */
+static int apple_plane_layout(const struct drm_format_info *fmt, u32 width,
+			      u32 height, u64 modifier, const u32 *pitches,
+			      const u32 *offsets, bool element_geometry,
+			      struct apple_plane_layout *planes, u32 *buf_size)
+{
+	u32 end, prev_end = 0;
+	int ret;
+
+	if (!width || !height || !fmt->hsub || !fmt->vsub ||
+	    !fmt->num_planes || fmt->num_planes > DCP_SURF_MAX_PLANES)
+		return -EINVAL;
+
+	*buf_size = 0;
+	for (u32 i = 0; i < fmt->num_planes; i++) {
+		struct apple_plane_layout *p = &planes[i];
+
+		if (offsets[i] < offsets[0])
+			return -EINVAL;
+		*p = (struct apple_plane_layout){
+			.width = i ? DIV_ROUND_UP_ULL(width, fmt->hsub) : width,
+			.height = i ? DIV_ROUND_UP_ULL(height, fmt->vsub) :
+				      height,
+			.offset = offsets[i] - offsets[0],
+		};
+		if (!p->width || !p->height)
+			return -EINVAL;
+
+		switch (modifier) {
+		case DRM_FORMAT_MOD_APPLE_INTERCHANGE:
+			ret = apple_get_ix_layout(p->width, p->height, fmt, i,
+						  p);
+			if (ret)
+				return ret;
+			if (p->offset < prev_end)
+				return -EINVAL;
+			break;
+		case DRM_FORMAT_MOD_INVALID:
+		case DRM_FORMAT_MOD_LINEAR:
+			if (!pitches[i] || pitches[i] & 63 ||
+			    check_mul_overflow(p->height, pitches[i], &p->size))
+				return -EINVAL;
+			p->image.tile_w = drm_format_info_block_width(fmt, i);
+			p->image.tile_h = drm_format_info_block_height(fmt, i);
+			/* tile_size is bytes per element, not pixels. */
+			p->tile_size = element_geometry ? fmt->char_per_block[i] :
+				       p->image.tile_w * p->image.tile_h;
+			p->stride = pitches[i];
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		if (check_add_overflow(p->offset, p->size, &end))
+			return -EINVAL;
+		prev_end = end;
+		*buf_size = max(*buf_size, end);
+	}
+
+	return 0;
+}
+
+/* The end of the surface in its GEM object, for framebuffer creation. */
+int apple_plane_fb_extent(const struct drm_format_info *fmt,
+			  const struct drm_mode_fb_cmd2 *mode_cmd, u64 *end)
+{
+	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
+	u32 buf_size;
+	int ret;
+
+	ret = apple_plane_layout(fmt, mode_cmd->width, mode_cmd->height,
+				 mode_cmd->modifier[0], mode_cmd->pitches,
+				 mode_cmd->offsets, false, layouts, &buf_size);
+	if (ret)
+		return ret;
+	*end = (u64)mode_cmd->offsets[0] + buf_size;
+
+	return 0;
+}
+
 static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
 				     bool element_geometry,
 				     struct apple_plane_layout *planes,
@@ -164,63 +278,23 @@ static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
 {
 	const struct drm_format_info *fmt = fb->format;
 	struct drm_gem_dma_object *first;
-	u32 end;
 	int ret;
 
-	if (!fb->width || !fb->height || !fmt->hsub || !fmt->vsub ||
-	    !fmt->num_planes || fmt->num_planes > DCP_SURF_MAX_PLANES)
+	if (!fmt->num_planes || fmt->num_planes > DCP_SURF_MAX_PLANES)
 		return -EINVAL;
 	first = drm_fb_dma_get_gem_obj(fb, 0);
 	if (!first)
 		return -EINVAL;
-
-	*buf_size = 0;
-	for (u32 i = 0; i < fmt->num_planes; i++) {
-		struct apple_plane_layout *p = &planes[i];
-		struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
-
-		/* DCP currently uses one GEM object for the whole surface. */
-		if (obj != first || fb->offsets[i] < fb->offsets[0])
-			return -EINVAL;
-		*p = (struct apple_plane_layout){
-			.width = i ? DIV_ROUND_UP_ULL(fb->width, fmt->hsub) :
-				     fb->width,
-			.height = i ? DIV_ROUND_UP_ULL(fb->height, fmt->vsub) :
-				      fb->height,
-			.offset = fb->offsets[i] - fb->offsets[0],
-		};
-		if (!p->width || !p->height)
+	/* DCP currently uses one GEM object for the whole surface. */
+	for (u32 i = 1; i < fmt->num_planes; i++)
+		if (drm_fb_dma_get_gem_obj(fb, i) != first)
 			return -EINVAL;
 
-		switch (fb->modifier) {
-		case DRM_FORMAT_MOD_APPLE_INTERCHANGE:
-			ret = apple_get_ix_layout(p->width, p->height, fmt, i,
-						  p);
-			if (ret)
-				return ret;
-			break;
-		case DRM_FORMAT_MOD_INVALID:
-		case DRM_FORMAT_MOD_LINEAR:
-			if (!fb->pitches[i] || fb->pitches[i] & 63 ||
-			    check_mul_overflow(p->height, fb->pitches[i],
-					       &p->size))
-				return -EINVAL;
-			p->image.tile_w = drm_format_info_block_width(fmt, i);
-			p->image.tile_h = drm_format_info_block_height(fmt, i);
-			/* tile_size is bytes per element, not pixels. */
-			p->tile_size = element_geometry ? fmt->char_per_block[i] :
-				       p->image.tile_w * p->image.tile_h;
-			p->stride = fb->pitches[i];
-			break;
-		default:
-			return -EINVAL;
-		}
-
-		if (check_add_overflow(p->offset, p->size, &end) ||
-		    (u64)fb->offsets[i] + p->size > obj->base.size ||
-		    check_add_overflow(*buf_size, p->size, buf_size))
-			return -EINVAL;
-	}
+	ret = apple_plane_layout(fmt, fb->width, fb->height, fb->modifier,
+				 fb->pitches, fb->offsets, element_geometry,
+				 planes, buf_size);
+	if (ret)
+		return ret;
 	if ((u64)fb->offsets[0] + *buf_size > first->base.size)
 		return -EINVAL;
 
@@ -488,6 +562,7 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 
 	struct drm_framebuffer *fb = base->fb;
 	const struct drm_format_info *fmt = fb->format;
+	const struct drm_format_info *dcp_fmt = apple_plane_dcp_format(fb);
 	bool element_geometry = apple_plane_element_geometry(base->crtc);
 
 	if (WARN_ON_ONCE(apple_plane_get_fb_layout(fb, element_geometry, layouts, &buf_size))) {
@@ -509,14 +584,20 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 	new_state->src_rect = drm_to_dcp_rect_fp(&base->src);
 	new_state->dst_rect = drm_to_dcp_rect(&base->dst);
 
+	/*
+	 * Interchange pitches are nominal and unused by the layout. Give DCP
+	 * the Y tile row stride the planes are built from, as linear surfaces
+	 * give their real Y pitch.
+	 */
 	new_state->surf = (struct dcp_surface){
 		.is_premultiplied = is_premultiplied,
 		.plane_cnt = fb->format->num_planes,
 		.plane_cnt2 = fb->format->num_planes,
-		.format = drm_format_to_dcp(fmt->format, base->color_range),
+		.format = drm_format_to_dcp(dcp_fmt->format, base->color_range),
 		.xfer_func = get_xfer_func(fmt->is_yuv, base->color_encoding),
 		.colorspace = get_colorspace(fmt->is_yuv, base->color_encoding),
-		.stride = fb->pitches[0],
+		.stride = fb->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE ?
+			  layouts[0].stride : fb->pitches[0],
 		.width = fb->width,
 		.height = fb->height,
 		.surface_id = plane->base.id,
@@ -533,9 +614,9 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 
 	if (element_geometry) {
 		/* Bytes per element, and the element's width and height in pixels */
-		new_state->surf.pix_size = fmt->char_per_block[0];
-		new_state->surf.pel_w = drm_format_info_block_width(fmt, 0);
-		new_state->surf.pel_h = drm_format_info_block_height(fmt, 0);
+		new_state->surf.pix_size = dcp_fmt->char_per_block[0];
+		new_state->surf.pel_w = drm_format_info_block_width(dcp_fmt, 0);
+		new_state->surf.pel_h = drm_format_info_block_height(dcp_fmt, 0);
 		/* Present only when compression_info describes a compressed plane */
 		new_state->surf.has_compr_info =
 			fb->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
