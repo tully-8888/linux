@@ -3476,6 +3476,20 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050 = {
 	},
 	.gpu = { [APPLE_CLPC_DCS] = 6, [APPLE_CLPC_SOC] = 2 },
 	/*
+	 * The busy-share ladder of t6050-die0.dtsi, for a DTB without
+	 * apple,gpu-busy-memory-states (a boot loader that carries an older
+	 * kernel's device trees). Without it every reported GPU job, a few
+	 * percent busy for a desktop, gets DCS 6 and fabric 2. The node's
+	 * properties still replace these.
+	 */
+	.gpu_busy = {
+		[APPLE_CLPC_DCS] = { 1, 2, 4, 6 },
+		[APPLE_CLPC_SOC] = { 0, 0, 0, 2 },
+	},
+	.gpu_busy_mid = 160,
+	.gpu_busy_high = 500,
+	.gpu_busy_top = 800,
+	/*
 	 * ANE demand, measured on J775c (M5 Max, H17): DCS 6 and fabric 2, the
 	 * top states this table already uses. unet-320 (8 tasks, 200 runs)
 	 * host p50 is 5504 us with no ANE floor and 2551 us at (6, 2); (6, 3)
