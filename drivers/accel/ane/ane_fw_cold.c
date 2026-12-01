@@ -6,9 +6,11 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
+#include <linux/irq.h>
 #include <linux/kexec.h>
 #include <linux/list.h>
 #include <linux/module.h>
@@ -166,6 +168,22 @@ struct ane_fw_backend {
 	/* A power-down outside a sleep: a stuck power word cannot wait for one. */
 	bool runtime_off;
 	u64 recoveries, recover_failures, recover_limited;
+	/*
+	 * The engine interrupt that may also end the sleeps of a firmware
+	 * wait (module parameter irq_wait), or -1. irq_ready: the firmware
+	 * is up and answering (end of a startup or warm boot until the start
+	 * of the next power-down or a quarantine), kept whether or not a line
+	 * is taken. The line is unmasked only while a wait sleeps on it
+	 * (irq_sleepers); the handler masks it again and counts. All under
+	 * irq_lock.
+	 */
+	int irq;
+	spinlock_t irq_lock;
+	wait_queue_head_t irq_wq;
+	bool irq_ready, irq_armed;
+	unsigned int irq_sleepers;
+	unsigned long irq_seq;
+	u64 irq_wakeups, irq_timeouts;
 };
 
 /* One ANE per SoC. The observer exists before platform driver registration:
@@ -226,6 +244,169 @@ static int ane_poll32(struct ane_fw_backend *b, void __iomem *a, u32 mask, u32 w
 	ane_fw_trace(b, 'p', a, want);
 	return readl_poll_timeout(a, value, (value & mask) == want, sleep_us, timeout_us);
 }
+
+/*
+ * Which of the node's two interrupts may also end the sleeps of a firmware
+ * wait, the way the M4 Pro's IRQ 1054 does (ane_h16_irq_pause()); -1, the
+ * default, polls only. Which H17 line follows the rings is not known yet:
+ * debugfs irq_wakeups against irq_timeouts tells. Read once, when the
+ * session is set up, so changing it needs a module reload.
+ */
+static int irq_wait = -1;
+module_param(irq_wait, int, 0444);
+MODULE_PARM_DESC(irq_wait,
+		 "H17: interrupt index (0 or 1) that may end firmware wait sleeps; -1 polls only (default)");
+
+/* Wake the sleeping waits; the line stays masked until a wait unmasks it again. */
+static irqreturn_t ane_fw_irq(int irq, void *data)
+{
+	struct ane_fw_backend *b = data;
+
+	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		if (b->irq_armed) {
+			disable_irq_nosync(irq);
+			b->irq_armed = false;
+		}
+		WRITE_ONCE(b->irq_seq, b->irq_seq + 1);
+	}
+	wake_up_all(&b->irq_wq);
+	return IRQ_HANDLED;
+}
+
+/*
+ * The firmware is up (startup or warm boot done), or about to lose power
+ * or be abandoned. Going down, new sleeps poll from here on, sleeps already
+ * on the line are woken (a new sequence, so they leave at once and poll),
+ * the line is masked and any handler still running on another CPU has
+ * finished before this returns, so no interrupt is taken across a
+ * power-down. Callers do this before the first child power or gate write
+ * of a power-down, on a quarantine and on a hung request; the startup
+ * handshake itself keeps its polled timing. Process context; takes only
+ * irq_lock, which the handler takes too, so callable under b->lock or the
+ * session lock.
+ */
+static void ane_fw_irq_set_ready(struct ane_fw_backend *b, bool on)
+{
+	int irq;
+
+	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		WRITE_ONCE(b->irq_ready, on);
+		irq = b->irq;
+		if (!on && b->irq_armed) {
+			b->irq_armed = false;
+			disable_irq_nosync(irq);
+		}
+		if (!on)
+			WRITE_ONCE(b->irq_seq, b->irq_seq + 1);
+	}
+	if (on)
+		return;
+	wake_up_all(&b->irq_wq);
+	if (irq >= 0)
+		synchronize_irq(irq);
+}
+
+/*
+ * Take the irq_wait line once, masked, before the session that sleeps on it
+ * exists. Readiness is tracked apart from the line, so a firmware started
+ * before this (the staged route runs startup before program) is used too.
+ * AIC2 has no irq_disable, so disable_irq_nosync() would be lazy: the line
+ * would stay unmasked in the controller until it fired again, then be
+ * masked by the flow handler and replayed on the next enable_irq().
+ * IRQ_DISABLE_UNLAZY masks it in the controller at once; free_irq() of the
+ * last handler clears the flag again.
+ */
+static void ane_fw_irq_init(struct ane_fw_backend *b)
+{
+	int irq, ret;
+
+	if (irq_wait < 0 || b->irq >= 0)
+		return;
+	if (irq_wait >= b->soc->interrupt_count) {
+		dev_warn(&b->pdev->dev, "H17 ANE: irq_wait %d: no such interrupt\n", irq_wait);
+		return;
+	}
+	irq = platform_get_irq(b->pdev, irq_wait);
+	if (irq < 0)
+		return;
+	ret = request_irq(irq, ane_fw_irq, IRQF_NO_AUTOEN, "ane-h17", b);
+	if (ret) {
+		dev_warn(&b->pdev->dev, "H17 ANE: interrupt %d: %d\n", irq, ret);
+		return;
+	}
+	/* Set only once the line is ours: a failed request leaves it alone. */
+	irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
+	scoped_guard(spinlock_irqsave, &b->irq_lock)
+		WRITE_ONCE(b->irq, irq);
+	dev_info(&b->pdev->dev, "H17 ANE: firmware waits may also end on interrupt %d (index %d)\n",
+		 irq, irq_wait);
+}
+
+/*
+ * One sleep of a wait: until the interrupt fires or the polled step ends.
+ * The sleep keeps the exact range of ane_fw_poll_pause() (min_us, with
+ * max_us - min_us of slack, as usleep_range() gives it) rather than the
+ * task's timer slack, so a line that never fires leaves the polled timing
+ * as it was. Several waits may sleep at once (ane_h16_program.c drops the
+ * session lock around a pause): the line is unmasked while any of them
+ * sleeps, and the last one to leave masks it again, so it is never left
+ * unmasked between waits or after a timeout.
+ */
+static void ane_fw_irq_pause(struct ane_fw_backend *b, u64 waited_ns)
+{
+	unsigned int min_us, max_us;
+	unsigned long seq = 0;
+	bool armed = false, woken = false;
+	ktime_t expires;
+	u64 delta;
+	DEFINE_WAIT(wait);
+
+	min_us = ane_fw_poll_sleep_us(waited_ns, &max_us);
+	if (!min_us) {
+		ane_fw_poll_pause(waited_ns);
+		return;
+	}
+	expires = ktime_add_us(ktime_get(), min_us);
+	delta = (u64)(max_us - min_us) * NSEC_PER_USEC;
+	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		if (b->irq_ready && b->irq >= 0) {
+			seq = b->irq_seq;
+			b->irq_sleepers++;
+			if (!b->irq_armed) {
+				b->irq_armed = true;
+				enable_irq(b->irq);
+			}
+			armed = true;
+		}
+	}
+	if (!armed) {
+		ane_fw_poll_pause(waited_ns);
+		return;
+	}
+	for (;;) {
+		prepare_to_wait(&b->irq_wq, &wait, TASK_UNINTERRUPTIBLE);
+		if (READ_ONCE(b->irq_seq) != seq) {
+			woken = true;
+			break;
+		}
+		/* 0: the step ran out. Otherwise woken: recheck, same deadline. */
+		if (!schedule_hrtimeout_range(&expires, delta, HRTIMER_MODE_ABS))
+			break;
+	}
+	finish_wait(&b->irq_wq, &wait);
+	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		if (!--b->irq_sleepers && b->irq_armed) {
+			b->irq_armed = false;
+			disable_irq_nosync(b->irq);
+		}
+		/* Admission closed (ane_fw_irq_set_ready()) counts as neither. */
+		if (b->irq_ready && (woken || b->irq_seq != seq))
+			b->irq_wakeups++;
+		else if (b->irq_ready)
+			b->irq_timeouts++;
+	}
+}
+
 static struct kexec_blocker ane_fw_kexec = {
 	.users = ATOMIC_INIT(0),
 	.reason = "ANE firmware retains private DMA mappings until hardware reset",
@@ -242,6 +423,8 @@ static int ane_fw_quarantine(struct ane_fw_backend *b, int error)
 	unsigned int i;
 
 	b->stage = ANE_STAGE_QUARANTINED;
+	/* No wait sleeps on the interrupt of a firmware given up on. */
+	ane_fw_irq_set_ready(b, false);
 	dev_err(&b->pdev->dev, "ANE quarantined (%d); mappings and power retained, reboot required\n",
 		error);
 	/* Runtime PM held a powered engine between requests: pin it on. */
@@ -624,6 +807,8 @@ static int ane_fw_power_down_staged(struct ane_fw_backend *b)
 	u32 sys;
 	int ret;
 
+	/* Nothing below waits on the firmware: mask the line before any power write. */
+	ane_fw_irq_set_ready(b, false);
 	ane_wr32(b, ane_rd32(b, sub) & ~0xf, sub);
 	ret = ane_poll32(b, sub, 0xf0, 0, 1, 100000);
 	if (ret)
@@ -663,6 +848,11 @@ static int ane_fw_power_down(struct ane_fw_backend *b)
 
 	if (!b->soc->macos_sleep)
 		return ane_fw_power_down_staged(b);
+	/*
+	 * Nothing below waits on the firmware: mask the line before the first
+	 * power write, so an early return leaves it masked too.
+	 */
+	ane_fw_irq_set_ready(b, false);
 	ret = ane_fw_ps_off(b, b->soc->pmgr_subblock);
 	if (ret)
 		return ret;
@@ -744,6 +934,7 @@ static int ane_fw_warm_boot(struct ane_fw_backend *b)
 	if (ret)
 		return ret;
 	dev_info(dev, "H17 ANE: firmware resumed (warm boot); programs kept\n");
+	ane_fw_irq_set_ready(b, true);
 	return 0;
 }
 
@@ -1444,6 +1635,14 @@ static void ane_fw_hung(void *ctx, int error)
 {
 	struct ane_fw_backend *b = ctx;
 
+	/*
+	 * Close interrupt admission first, also when no recovery follows (a
+	 * sleep, or the recovery limit): a report wait that dropped the
+	 * session lock may sleep on the line, and the firmware given up on
+	 * must not be heard again. Only irq_lock and synchronize_irq(), which
+	 * the session lock does not order against.
+	 */
+	ane_fw_irq_set_ready(b, false);
 	if (READ_ONCE(b->in_sleep))
 		return;
 	if (READ_ONCE(b->recover_limit.tripped)) {
@@ -2137,11 +2336,19 @@ static u64 ane_fw_now(void *ctx)
 /*
  * Every wait polls, with the shared pacing (see ane_fw_poll_sleep_us()):
  * busy steps for the first 30 us, then short sleeps, backing off for long
- * waits such as a stalled request.
+ * waits such as a stalled request. With irq_wait, a sleep past the busy
+ * steps may also end on the engine interrupt; its polled range stays the
+ * bound, and the wait itself still reads and acknowledges the rings.
  */
 static void ane_fw_relax(void *ctx, u64 waited_ns)
 {
-	ane_fw_poll_pause(waited_ns);
+	struct ane_fw_backend *b = ctx;
+
+	if (READ_ONCE(b->irq_ready) && READ_ONCE(b->irq) >= 0 &&
+	    waited_ns >= ANE_FW_POLL_SPIN_NS && !READ_ONCE(b->transport.error))
+		ane_fw_irq_pause(b, waited_ns);
+	else
+		ane_fw_poll_pause(waited_ns);
 }
 
 static void ane_fw_refused(void *ctx, u64 word0, u64 word1, u64 word2, int error)
@@ -2665,6 +2872,7 @@ static int ane_fw_startup(struct ane_fw_backend *b)
 		ane_wr32(b, 1, b->engine + b->soc->scratch + 0x38);
 		ane_wr32(b, 0, b->engine + b->soc->scratch + 0x40);
 	}
+	ane_fw_irq_set_ready(b, true);
 	return 0;
 }
 
@@ -2812,6 +3020,9 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 		root = debugfs_create_dir("ane-h17", NULL);
 	dir = debugfs_create_dir(dev_name(&b->pdev->dev), root);
 	debugfs_create_file("execute", 0600, dir, &b->session, &ane_fw_execute_fops);
+	/* irq_wait: sleeps the interrupt ended, against sleeps that ran out. */
+	debugfs_create_u64("irq_wakeups", 0400, dir, &b->irq_wakeups);
+	debugfs_create_u64("irq_timeouts", 0400, dir, &b->irq_timeouts);
 	/* Hung-request recoveries (ane_fw_hung()), at runtime or by a sleep. */
 	debugfs_create_u64("recoveries", 0400, dir, &b->recoveries);
 	debugfs_create_u64("recover_failures", 0400, dir, &b->recover_failures);
@@ -2841,6 +3052,7 @@ static int ane_fw_program_stage(struct ane_fw_backend *b)
 	if (ret)
 		return ret;
 	b->session.gate_hold_ns = ANE_FW_GATE_HOLD_NS;
+	ane_fw_irq_init(b);
 	ret = ane_h16_accel_register(&b->pdev->dev, &b->session);
 	if (ret) {
 		apple_clpc_ane_put(b->clpc);
@@ -2873,6 +3085,7 @@ static int ane_fw_register_parked(struct ane_fw_backend *b)
 	if (ret)
 		return ret;
 	b->session.gate_hold_ns = ANE_FW_GATE_HOLD_NS;
+	ane_fw_irq_init(b);
 	ret = ane_h16_accel_register(&b->pdev->dev, &b->session);
 	if (ret) {
 		apple_clpc_ane_put(b->clpc);
@@ -3149,6 +3362,8 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 		iounmap(b->pmgr);
 	if (b->gate)
 		iounmap(b->gate);
+	if (b->irq >= 0)
+		free_irq(b->irq, b);
 	apple_clpc_ane_put(b->clpc);
 	put_device(&b->pdev->dev);
 	kfree(b);
@@ -3195,6 +3410,9 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	drm_mm_init(&b->dva_window, ANE_FW_ALLOC_DVA, ANE_FW_WINDOW);
 	mutex_init(&b->window_lock);
 	mutex_init(&b->lock);
+	b->irq = -1;
+	spin_lock_init(&b->irq_lock);
+	init_waitqueue_head(&b->irq_wq);
 	INIT_LIST_HEAD(&b->mappings);
 	if (of_property_count_strings(np, "reg-names") != soc->reg_count ||
 	    of_irq_count(np) != soc->interrupt_count ||
