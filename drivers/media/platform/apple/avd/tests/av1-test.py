@@ -77,6 +77,7 @@ static void *vb2_plane_vaddr(struct vb2_buffer *b,int p){(void)p;return b->cpu;}
 static unsigned long vb2_get_plane_payload(struct vb2_buffer *b,unsigned int p){(void)b;(void)p;return 1UL<<20;}
 static struct vb2_v4l2_buffer *current_src,*current_dst;
 static struct vb2_v4l2_buffer *v4l2_m2m_next_src_buf(void *m){(void)m;return current_src;}
+static struct vb2_v4l2_buffer *v4l2_m2m_next_dst_buf(void *m){(void)m;return current_dst;}
 struct device;
 struct v4l2_ctrl {unsigned int id; unsigned int elems, elem_size; union {void *p;} p_cur;};
 static void v4l2_ctrl_lock(struct v4l2_ctrl *c){(void)c;}
