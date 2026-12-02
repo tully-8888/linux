@@ -1480,8 +1480,10 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			vb->planes[plane].dbuf_mapped = 1;
 		}
 	} else {
-		for (plane = 0; plane < vb->num_planes; ++plane)
+		for (plane = 0; plane < vb->num_planes; ++plane) {
 			dma_buf_put(planes[plane].dbuf);
+			planes[plane].dbuf = NULL;
+		}
 	}
 
 	/*
