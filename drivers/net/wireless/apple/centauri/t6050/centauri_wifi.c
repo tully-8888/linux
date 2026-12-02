@@ -932,13 +932,36 @@ static void data_unquiesce(struct centauri_t6050_wifi *wifi)
 /*
  * Stop the queue and drop the frames waiting for a TX slot, in one critical
  * section, so that a TX batch that saw the link open cannot wake the queue
- * after this.
+ * after this. A registration that failed before the netdev exists has no
+ * queue to stop and no frame to drop.
  */
 static void data_tx_flush(struct centauri_t6050_wifi *wifi)
 {
+	if (!wifi->netdev)
+		return;
 	spin_lock_bh(&wifi->data_tx_lock);
 	netif_stop_queue(wifi->netdev);
 	skb_queue_purge(&wifi->data_tx_queue);
+	spin_unlock_bh(&wifi->data_tx_lock);
+}
+
+/*
+ * The RX path counts under data_rx_lock and the TX path under data_tx_lock:
+ * read each direction's packets and bytes under its own lock, so that both
+ * come from the same point.
+ */
+static void data_counters_read(struct centauri_t6050_wifi *wifi,
+			       struct net_device_stats *counters)
+{
+	const struct net_device_stats *live = &wifi->netdev->stats;
+
+	spin_lock_bh(&wifi->data_rx_lock);
+	counters->rx_packets = live->rx_packets;
+	counters->rx_bytes = live->rx_bytes;
+	spin_unlock_bh(&wifi->data_rx_lock);
+	spin_lock_bh(&wifi->data_tx_lock);
+	counters->tx_packets = live->tx_packets;
+	counters->tx_bytes = live->tx_bytes;
 	spin_unlock_bh(&wifi->data_tx_lock);
 }
 
@@ -2503,7 +2526,7 @@ static void connect_worker(struct work_struct *work)
 	 * that no frame counted after the publish lands in the baseline.
 	 */
 	if (status == WLAN_STATUS_SUCCESS)
-		wifi->station_start = wifi->netdev->stats;
+		data_counters_read(wifi, &wifi->station_start);
 	WRITE_ONCE(wifi->connected, status == WLAN_STATUS_SUCCESS);
 	wifi->station_signal_valid = false;
 	if (wifi->connected) {
@@ -3042,8 +3065,8 @@ int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 out_unpause:
 	WRITE_ONCE(wifi->tx_paused, false);
 	data_unquiesce(wifi);
-	if (wifi->connected && !wifi->disconnect_event &&
-	    netif_running(wifi->netdev) &&
+	/* Not after a command fault in the sleep commands above. */
+	if (data_tx_open(wifi) && !wifi->disconnect_event &&
 	    (wifi->data_rings_open & BIT(5)))
 		netif_wake_queue(wifi->netdev);
 	mutex_unlock(&wifi->lock);
@@ -3795,7 +3818,7 @@ static void fill_station_stats(struct centauri_t6050_wifi *wifi,
 
 static void fill_station(struct centauri_t6050_wifi *wifi, struct station_info *sinfo)
 {
-	const struct net_device_stats *stats = &wifi->netdev->stats;
+	struct net_device_stats now;
 
 	if (!wifi->scan_request &&
 	    time_after_eq(jiffies, wifi->station_signal_at + HZ)) {
@@ -3809,10 +3832,11 @@ static void fill_station(struct centauri_t6050_wifi *wifi, struct station_info *
 			 BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
 			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
 	sinfo->connected_time = (jiffies - wifi->connected_at) / HZ;
-	sinfo->rx_bytes = stats->rx_bytes - wifi->station_start.rx_bytes;
-	sinfo->tx_bytes = stats->tx_bytes - wifi->station_start.tx_bytes;
-	sinfo->rx_packets = stats->rx_packets - wifi->station_start.rx_packets;
-	sinfo->tx_packets = stats->tx_packets - wifi->station_start.tx_packets;
+	data_counters_read(wifi, &now);
+	sinfo->rx_bytes = now.rx_bytes - wifi->station_start.rx_bytes;
+	sinfo->tx_bytes = now.tx_bytes - wifi->station_start.tx_bytes;
+	sinfo->rx_packets = now.rx_packets - wifi->station_start.rx_packets;
+	sinfo->tx_packets = now.tx_packets - wifi->station_start.tx_packets;
 	if (wifi->station_signal_valid) {
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 		sinfo->signal = wifi->station_signal;
@@ -3981,7 +4005,8 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 	} else {
 		spin_lock(&wifi->data_tx_lock);
 	}
-	if (!READ_ONCE(wifi->connected)) {
+	/* A command fault sets command_failed under this lock: no enqueue after it. */
+	if (!READ_ONCE(wifi->connected) || READ_ONCE(wifi->command_failed)) {
 		spin_unlock(&wifi->data_tx_lock);
 		netdev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
