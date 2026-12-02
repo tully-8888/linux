@@ -60,13 +60,26 @@ impl Pair {
 }
 
 pub(super) fn snapshot(memory: &memory::Memory, ordinal: u64) -> Result<retirement::Snapshot> {
+    snapshot_with(memory, ordinal, None)
+}
+
+/// [`snapshot`] with the shared list head the caller already sampled under the storage lock,
+/// or `None` to sample it here.
+pub(super) fn snapshot_with(
+    memory: &memory::Memory,
+    ordinal: u64,
+    head: Option<[u64; 2]>,
+) -> Result<retirement::Snapshot> {
     if !memory.owns(ordinal) {
         return Err(EIO);
     }
     let cursors = memory.graph.cursors()?;
     // The logical shared head, whose membership may include other pairs. Individual
     // completion does not require it empty.
-    let head = memory.context.work_head()?;
+    let head = match head {
+        Some(head) => head,
+        None => memory.context.work_head()?,
+    };
     Ok(retirement::Snapshot {
         cursors,
         job_list_empty: head == [0, memory.context.work_head_address()],

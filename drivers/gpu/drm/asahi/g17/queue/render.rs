@@ -169,6 +169,8 @@ struct Active {
     context_update: bool,
     failed: bool,
     drained_result: Option<Result<[u64; 4]>>,
+    /// The work-state node word of the group's ioctl at publication (M5), for the timeout report.
+    node: u32,
     /// First observation of this group retired and unlinked without execution.
     abandoned_since: Option<u64>,
     /// First observation of this group executed and consumed while its stamps lagged.
@@ -178,6 +180,96 @@ struct Active {
     /// descriptor slot stays held until stamps cover the group. Also set for a group that
     /// retired behind such groups: it leaves the pair after them.
     stamps_owed: bool,
+}
+
+/// Where the timeout report found the context's list head among the groups it lists.
+enum HeadMatch {
+    Unavailable,
+    Empty,
+    /// Inside the node of the listed group at this index.
+    Known(usize),
+    Unknown,
+}
+impl kernel::fmt::Display for HeadMatch {
+    fn fmt(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("unavailable"),
+            Self::Empty => f.write_str("empty"),
+            Self::Known(index) => write!(f, "known:{}", index),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
+/// A timeout report value, or "unavailable" when it could not be read.
+struct Shown<T> {
+    value: Option<T>,
+    hex: bool,
+}
+impl<T> Shown<T> {
+    fn dec(value: Option<T>) -> Self {
+        Self { value, hex: false }
+    }
+    fn hex(value: Option<T>) -> Self {
+        Self { value, hex: true }
+    }
+}
+impl<T: core::fmt::Debug> kernel::fmt::Display for Shown<T> {
+    fn fmt(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        match &self.value {
+            None => f.write_str("unavailable"),
+            Some(value) if self.hex => write!(f, "{:x?}", value),
+            Some(value) => write!(f, "{:?}", value),
+        }
+    }
+}
+
+/// Groups the timeout node view lists: the front one and up to four after it.
+const TIMEOUT_NODE_GROUPS: usize = 5;
+
+/// One listed group of a [`TimeoutNodes`] view.
+struct NodeRow {
+    ordinal: u64,
+    published: u64,
+    outer: bool,
+    owed: bool,
+    word: u32,
+    counts: Option<[u32; 3]>,
+}
+
+/// A render timeout's work-state node view, captured under the device lock with the timeout
+/// report and printed after the settlement releases it (`DeferredBatch::finish`).
+pub(crate) struct TimeoutNodes {
+    slot: u8,
+    head: Option<[u64; 2]>,
+    matched: HeadMatch,
+    free_list: Option<[u64; 2]>,
+    rows: [Option<NodeRow>; TIMEOUT_NODE_GROUPS],
+}
+impl TimeoutNodes {
+    pub(crate) fn emit(&self) {
+        pr_warn!(
+            "G17: render timeout slot {} nodes: head (hex) {} head={}, free list [submitted, completed] {}, page B not read\n",
+            self.slot,
+            Shown::hex(self.head),
+            self.matched,
+            Shown::dec(self.free_list)
+        );
+        for (index, row) in self.rows.iter().enumerate() {
+            let Some(row) = row else { break };
+            pr_warn!(
+                "G17: render timeout slot {} node {}: ordinal {} publication {} outer {} owed {} word {:#x} kicks [host, fw submitted, completed] {}\n",
+                self.slot,
+                index,
+                row.ordinal,
+                row.published,
+                row.outer,
+                row.owed,
+                row.word,
+                Shown::dec(row.counts)
+            );
+        }
+    }
 }
 
 /// A firmware-retired, unexecuted group must hold on two observations this far
@@ -1300,6 +1392,7 @@ impl Pair {
                     || (m5 && self.previous.as_ref().is_some_and(|p| p.publication.is_none())),
                 failed: false,
                 drained_result: None,
+                node: if m5 { work.word() } else { u32::MAX },
                 abandoned_since: None,
                 stamp_wait_since: None,
                 stamps_owed: false,
@@ -1782,13 +1875,20 @@ impl Pair {
     /// entries (the cursors) and whether its halves ran (the pass record, which the tiler and
     /// fragment processing write). It separates work the firmware never picked up from work it
     /// started and never finished, which the error alone does not say. The first few groups of a
-    /// boot report; the rest would repeat them.
-    pub(crate) fn report_timeout(&self, stamps: [u32; 2], state: u32) {
+    /// boot report; the rest would repeat them. With `nodes`, an M5 report also returns the
+    /// work-state node view, sampled with the report's own list head, for the caller to print
+    /// after the device lock.
+    pub(crate) fn report_timeout(
+        &self,
+        stamps: [u32; 2],
+        state: u32,
+        nodes: bool,
+    ) -> Option<TimeoutNodes> {
         /// Timeouts reported per boot: enough for every client of a parallel batch; the rest repeat them.
         const REPORTS: u32 = 8;
         static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= REPORTS {
-            return;
+            return None;
         }
         let Some(front) = self
             .active
@@ -1796,19 +1896,22 @@ impl Pair {
             .find(|active| !active.stamps_owed)
             .or_else(|| self.active.front())
         else {
-            return;
+            return None;
         };
         let ordinal = front.ticket.ordinal;
         // M5: tiling start and end, fragment start and end; which of them were written says
         // which half of the render stopped.
         let stages = self.memory.stage_timestamps(ordinal).unwrap_or_default();
-        let Ok(snapshot) = observation::snapshot(&self.memory, ordinal) else {
+        let view = (nodes && self.memory.graph.is_m5()).then(|| self.capture_timeout_nodes(front));
+        let Ok(snapshot) =
+            observation::snapshot_with(&self.memory, ordinal, view.as_ref().and_then(|v| v.head))
+        else {
             pr_warn!(
                 "G17: render timeout slot {} ordinal {}: its graph could not be read\n",
                 self.slot,
                 ordinal
             );
-            return;
+            return view;
         };
         pr_warn!(
             "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}\n",
@@ -1828,6 +1931,54 @@ impl Pair {
             snapshot.cursors[1],
             if snapshot.job_list_empty { "empty" } else { "not empty" }
         );
+        view
+    }
+
+    /// The timeout report's work-state view: the context's list head, the pair's free-list
+    /// counters and the node counts of `front` and up to four groups after it, sampled under
+    /// one hold of the storage lock, whose head sample the report then uses. A group of
+    /// another context is not read. Page B is not read: no host accessor reads it.
+    fn capture_timeout_nodes(&self, front: &Active) -> TimeoutNodes {
+        const GROUPS: usize = TIMEOUT_NODE_GROUPS;
+        let context = &self.memory.context;
+        let first = self
+            .active
+            .iter()
+            .position(|active| core::ptr::eq(active, front))
+            .unwrap_or(0);
+        let groups = || self.active.iter().skip(first).take(GROUPS);
+        let mut words = [u32::MAX; GROUPS];
+        for (word, active) in words.iter_mut().zip(groups()) {
+            if Arc::ptr_eq(&active.packet.context, context) {
+                *word = active.node;
+            }
+        }
+        let mut counts = [None; GROUPS];
+        let (head, matched, free_list) =
+            match context.work_diagnostic(&words, &mut counts, || self.free_list.counters()) {
+                Ok((head, empty, known, free_list)) => (
+                    Some(head),
+                    if empty {
+                        HeadMatch::Empty
+                    } else {
+                        known.map_or(HeadMatch::Unknown, HeadMatch::Known)
+                    },
+                    free_list.ok(),
+                ),
+                Err(_) => (None, HeadMatch::Unavailable, None),
+            };
+        let mut rows = [const { None }; GROUPS];
+        for ((row, active), count) in rows.iter_mut().zip(groups()).zip(counts) {
+            *row = Some(NodeRow {
+                ordinal: active.ticket.ordinal,
+                published: active.published,
+                outer: active.outer_published,
+                owed: active.stamps_owed,
+                word: active.node,
+                counts: count,
+            });
+        }
+        TimeoutNodes { slot: self.slot, head, matched, free_list, rows }
     }
 
     fn selected(&self, masks: Option<[u64; 2]>) -> bool {

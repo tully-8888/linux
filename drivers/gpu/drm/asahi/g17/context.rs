@@ -146,6 +146,22 @@ impl WorkStorage {
         fence(Ordering::Acquire);
         Ok(completed >= self.counts[slot])
     }
+    /// Timeout diagnostics of node `word`, with the checks and accessors of [`Self::drained`]:
+    /// the host's expected kick count, the firmware-visible submitted counter and the
+    /// firmware's completed count.
+    fn counts(&self, word: u32) -> Result<[u32; 3]> {
+        let slot = (word & 63) as usize;
+        if self.words.get(slot) != Some(&Some(word)) {
+            return Err(EINVAL);
+        }
+        let submitted = self.object.word(UAT_PGSZ + slot * 4)?.load(Ordering::Relaxed);
+        let completed = self
+            .object
+            .word(slot * NODE_STRIDE + core::mem::offset_of!(fw::WorkNode, completed))?
+            .load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        Ok([self.counts[slot], submitted, completed])
+    }
     fn change_count(&mut self, word: u32, kicks: u32, add: bool) -> Result<u32> {
         let slot = (word & 63) as usize;
         if self.words.get(slot) != Some(&Some(word)) {
@@ -595,6 +611,37 @@ impl Context {
         ];
         fence(Ordering::Acquire);
         Ok(head)
+    }
+    /// Timeout diagnostics, all under one hold of the storage lock: the shared list head (the
+    /// same sample [`Self::work_head`] takes), whether it is empty, the index of the first of
+    /// `words` whose full word the storage still confirms and whose node slot holds the head,
+    /// the counts of each of `words` (`None` when the slot no longer holds that word) and
+    /// `sample`'s result. A node's counts cover every kick that shares it, and a released slot
+    /// not yet reused keeps its last owner's counts. The addresses stay on the host.
+    pub(crate) fn work_diagnostic<R>(
+        &self,
+        words: &[u32],
+        counts: &mut [Option<[u32; 3]>],
+        sample: impl FnOnce() -> R,
+    ) -> Result<([u64; 2], bool, Option<usize>, R)> {
+        let work = self.work.lock();
+        for (word, count) in words.iter().zip(counts.iter_mut()) {
+            *count = work.counts(*word).ok();
+        }
+        let sampled = sample();
+        let head = [
+            work.object.dword(UAT_PGSZ + 0x400)?.load(Ordering::Relaxed),
+            work.object.dword(UAT_PGSZ + 0x408)?.load(Ordering::Relaxed),
+        ];
+        fence(Ordering::Acquire);
+        drop(work);
+        let base = self.work_base;
+        let empty = head == [0, base + (UAT_PGSZ + 0x400) as u64];
+        let known = words.iter().zip(counts.iter()).position(|(&word, count)| {
+            let start = base + u64::from(word & 63) * NODE_STRIDE as u64;
+            count.is_some() && word != FREE && (start..start + NODE_STRIDE as u64).contains(&head[0])
+        });
+        Ok((head, empty, known, sampled))
     }
 
     /// Record that a kill of this context was published (see `kill_published`).

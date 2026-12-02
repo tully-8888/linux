@@ -234,6 +234,11 @@ impl VmStatus {
         self.teardown_expired.store(true, Ordering::Release);
     }
 
+    /// Whether a queue teardown stopped waiting for this VM's work ([`Self::note_teardown_expired`]).
+    pub(crate) fn teardown_expired(&self) -> bool {
+        self.teardown_expired.load(Ordering::Acquire)
+    }
+
     /// Rejected submissions and contention leave the VM usable.
     #[track_caller]
     pub(crate) fn record_if_device_loss(&self, error: Error) {

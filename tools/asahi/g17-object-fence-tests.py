@@ -959,8 +959,9 @@ fn main() {
 
 def source_rules(context, observation, tree):
     """Every exposure of the work storage address goes through a marking accessor."""
-    # Only these use work_base: the field, Context::new, the head and the node accessor.
-    assert context.count('work_base') == 6, context.count('work_base')
+    # Only these use work_base: the field, Context::new, the head, the node accessor and the
+    # timeout report's node range, which stays on the host.
+    assert context.count('work_base') == 7, context.count('work_base')
     head = block(context, '    pub(crate) fn work_head_address(')
     node = block(context, '    pub(crate) fn node_va(&self) -> Result<u64> {')
     assert 'self.work_base + (UAT_PGSZ + 0x400) as u64' in head

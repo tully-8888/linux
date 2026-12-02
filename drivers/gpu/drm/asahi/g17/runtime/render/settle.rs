@@ -67,6 +67,9 @@ impl crate::g17::Firmware {
             return Ok(());
         };
         let slot = usize::from(slot);
+        // One work-state node view per exact watchdog timeout, never for a queue teardown's
+        // expired wait; the first report of this settlement takes it.
+        let mut nodes = !packet.completion.status().teardown_expired();
         loop {
             let pair = self
                 .queues
@@ -98,7 +101,10 @@ impl crate::g17::Firmware {
                     if !packet.completion.status().unobserved_teardown(ETIMEDOUT)
                         || crate::debug::debug_enabled(crate::debug::DebugFlags::VerboseFaults)
                     {
-                        pair.report_timeout(stamps, state);
+                        if let Some(view) = pair.report_timeout(stamps, state, nodes) {
+                            deferred.note_timeout_nodes(view);
+                        }
+                        nodes = false;
                     }
                     pair.expire_stamp_wait(packet, stamps, state)?;
                 }

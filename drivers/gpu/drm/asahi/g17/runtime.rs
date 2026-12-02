@@ -2272,6 +2272,8 @@ pub(super) struct DeferredBatch {
     render: KVVec<super::freelist::RenderBacking>,
     /// Tiler-heap extensions removed from idle heaps, with their aliases.
     tvb: KVVec<super::buffer::TvbRelease>,
+    /// A render timeout's work-state node view, printed in `finish`, off-lock.
+    timeout_nodes: Option<super::queue::render::TimeoutNodes>,
 }
 impl DeferredBatch {
     const DEPTH: usize = if crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize
@@ -2307,6 +2309,7 @@ impl DeferredBatch {
             vacated: KVVec::new(),
             render: KVVec::new(),
             tvb: KVVec::new(),
+            timeout_nodes: None,
         }
     }
     /// Holds nothing: finished, or never used.
@@ -2317,6 +2320,11 @@ impl DeferredBatch {
             && self.vacated.is_empty()
             && self.render.is_empty()
             && self.tvb.is_empty()
+            && self.timeout_nodes.is_none()
+    }
+    /// Keep a render timeout's node view for `finish`; a later one of the same batch replaces it.
+    pub(super) fn note_timeout_nodes(&mut self, view: super::queue::render::TimeoutNodes) {
+        self.timeout_nodes = Some(view);
     }
     fn with_capacity(capacity: usize, detached: usize) -> Result<Self> {
         let render_slots = if detached != 0 {
@@ -2331,6 +2339,7 @@ impl DeferredBatch {
             vacated: KVVec::with_capacity(detached, GFP_KERNEL)?,
             render: KVVec::with_capacity(render_slots, GFP_KERNEL)?,
             tvb: KVVec::with_capacity(render_slots, GFP_KERNEL)?,
+            timeout_nodes: None,
         })
     }
     /// Keeps the detached owner's unmapping and VM teardown out of the device
@@ -2453,6 +2462,9 @@ impl DeferredBatch {
         }
         for release in self.tvb.drain_all() {
             drop(release);
+        }
+        if let Some(view) = self.timeout_nodes.take() {
+            view.emit();
         }
     }
 }

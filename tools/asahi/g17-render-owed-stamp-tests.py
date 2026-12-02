@@ -143,6 +143,7 @@ def fixture():
         'pub(crate) fn stamp_waiting(',
         'pub(crate) fn expire_stamp_wait(',
         'pub(crate) fn report_timeout(',
+        'fn capture_timeout_nodes(',
         'fn selected(',
         'pub(crate) fn timeout_head(',
         'pub(crate) fn contains_packet(',
@@ -299,6 +300,7 @@ impl VmStatus {
     fn new() -> Arc<Self> { Arc::new(Self { recorded: RefCell::new(Vec::new()) }) }
     fn record(&self, error: Error) { self.recorded.borrow_mut().push(error); }
     fn unobserved_teardown(&self, _: Error) -> bool { false }
+    fn teardown_expired(&self) -> bool { false }
 }
 
 pub struct WorkState { drained: Cell<bool> }
@@ -396,6 +398,7 @@ impl DeferredBatch {
         Ok(())
     }
     fn finish(&mut self) { for event in self.0.drain(..) { event.finish(); } }
+    fn note_timeout_nodes(&mut self, view: TimeoutNodes) { view.emit(); }
 }
 
 pub struct Vm(u64);
@@ -404,6 +407,17 @@ pub struct Context { vm: Vm, id: u32 }
 impl Context {
     fn vm(&self) -> &Vm { &self.vm }
     fn id(&self) -> u32 { self.id }
+    fn work_diagnostic<R>(
+        &self,
+        words: &[u32],
+        counts: &mut [Option<[u32; 3]>],
+        sample: impl FnOnce() -> R,
+    ) -> Result<([u64; 2], bool, Option<usize>, R)> {
+        for count in counts.iter_mut().take(words.len()) {
+            *count = None;
+        }
+        Ok(([0, 0], true, None, sample()))
+    }
 }
 
 pub struct Packet {
@@ -481,6 +495,13 @@ mod observation {
             job_list_empty: memory.job_list_empty.get(),
             pass: memory.pass(ordinal)?,
         })
+    }
+    pub(super) fn snapshot_with(
+        memory: &RenderMemory,
+        ordinal: u64,
+        _head: Option<[u64; 2]>,
+    ) -> Result<Snapshot> {
+        snapshot(memory, ordinal)
     }
 }
 use observation::snapshot;
@@ -569,7 +590,17 @@ fn completion_noted(qids: [u8; 2], masks: [u64; 2]) -> bool {
     masks[fragment / 64] & (1u64 << (fragment % 64)) != 0
 }
 
-''' + item(render_src, 'struct Active {') + r'''
+''' + item(render_src, 'struct Active {') + '\n' + '\n'.join(
+    item(render_src, sig).replace('kernel::fmt::', 'core::fmt::') for sig in [
+        'enum HeadMatch {',
+        'impl kernel::fmt::Display for HeadMatch {',
+        'struct Shown<T> {',
+        'impl<T> Shown<T> {',
+        'impl<T: core::fmt::Debug> kernel::fmt::Display for Shown<T> {',
+        'struct NodeRow {',
+        'pub(crate) struct TimeoutNodes {',
+        'impl TimeoutNodes {',
+    ]) + '\n' + line(render_src, 'const TIMEOUT_NODE_GROUPS:') + r'''
 
 pub struct Pair {
     slot: u8,
@@ -842,6 +873,7 @@ mod tests {
             context_update: pair.context_update,
             failed: false,
             drained_result: None,
+            node: 0,
             abandoned_since: None,
             stamp_wait_since: None,
             stamps_owed: false,
