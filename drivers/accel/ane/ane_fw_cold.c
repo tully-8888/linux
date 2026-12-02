@@ -45,6 +45,8 @@
 #define ANE_FW_TIMEOUT_NS (3ULL * NSEC_PER_SEC)
 /* Engine bridge words a power-up can record (T8142 updates 25). */
 #define ANE_FW_BRIDGE_MAX 32
+/* Engine interrupt lines irq_wait_switch can take (interrupt_count). */
+#define ANE_FW_IRQ_LINES 2
 
 /*
  * bridge_record: the engine bridge words of the reference table
@@ -203,6 +205,16 @@ struct ane_fw_backend {
 	 * irq_lock.
 	 */
 	int irq;
+	/*
+	 * Each line taken, by index (-1: not taken), freed at teardown. With
+	 * irq_wait_switch every line is taken, irq_index (under irq_lock)
+	 * names the one in irq, or -1, and irq_taken stops a second setup.
+	 */
+	int irq_lines[ANE_FW_IRQ_LINES];
+	int irq_index;
+	bool irq_taken;
+	/* One irq_index switch at a time, through the drain of the old line. */
+	struct mutex irq_switch_lock;
 	spinlock_t irq_lock;
 	wait_queue_head_t irq_wq;
 	bool irq_ready, irq_armed;
@@ -290,12 +302,35 @@ module_param(irq_wait, int, 0444);
 MODULE_PARM_DESC(irq_wait,
 		 "H17: interrupt index (0 or 1) that may end firmware wait sleeps; -1 polls only (default)");
 
+/*
+ * Local diagnostic: take every engine line at setup, all masked, start on
+ * the irq_wait one (or none) and let debugfs irq_index pick another at
+ * runtime, so one boot can compare them. Off, irq_wait works as above.
+ */
+static bool irq_wait_switch;
+module_param(irq_wait_switch, bool, 0444);
+MODULE_PARM_DESC(irq_wait_switch,
+		 "H17: take every interrupt line and switch the irq_wait one from debugfs irq_index");
+
+/* Lines irq_lines can hold; every H17 node has two. */
+static int ane_fw_irq_count(const struct ane_fw_backend *b)
+{
+	return min_t(int, b->soc->interrupt_count, ANE_FW_IRQ_LINES);
+}
+
 /* Wake the sleeping waits; the line stays masked until a wait unmasks it again. */
 static irqreturn_t ane_fw_irq(int irq, void *data)
 {
 	struct ane_fw_backend *b = data;
 
 	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		/*
+		 * A line switched away from (irq_index) while this handler
+		 * waited for the lock: it is already masked, and a second
+		 * disable would outlast the next enable_irq().
+		 */
+		if (irq != b->irq)
+			return IRQ_HANDLED;
 		if (b->irq_armed) {
 			disable_irq_nosync(irq);
 			b->irq_armed = false;
@@ -320,7 +355,7 @@ static irqreturn_t ane_fw_irq(int irq, void *data)
  */
 static void ane_fw_irq_set_ready(struct ane_fw_backend *b, bool on)
 {
-	int irq;
+	int i, irq;
 
 	scoped_guard(spinlock_irqsave, &b->irq_lock) {
 		WRITE_ONCE(b->irq_ready, on);
@@ -337,6 +372,13 @@ static void ane_fw_irq_set_ready(struct ane_fw_backend *b, bool on)
 	wake_up_all(&b->irq_wq);
 	if (irq >= 0)
 		synchronize_irq(irq);
+	/*
+	 * irq_wait_switch: a line switched away from may still run its
+	 * handler while irq_index_set() drains it; drain every line taken.
+	 */
+	for (i = 0; i < ANE_FW_IRQ_LINES; i++)
+		if (b->irq_lines[i] >= 0 && b->irq_lines[i] != irq)
+			synchronize_irq(b->irq_lines[i]);
 }
 
 /*
@@ -349,26 +391,68 @@ static void ane_fw_irq_set_ready(struct ane_fw_backend *b, bool on)
  * IRQ_DISABLE_UNLAZY masks it in the controller at once; free_irq() of the
  * last handler clears the flag again.
  */
-static void ane_fw_irq_init(struct ane_fw_backend *b)
+static int ane_fw_irq_take(struct ane_fw_backend *b, int index)
 {
 	int irq, ret;
 
-	if (irq_wait < 0 || b->irq >= 0)
-		return;
-	if (irq_wait >= b->soc->interrupt_count) {
-		dev_warn(&b->pdev->dev, "H17 ANE: irq_wait %d: no such interrupt\n", irq_wait);
-		return;
-	}
-	irq = platform_get_irq(b->pdev, irq_wait);
+	irq = platform_get_irq(b->pdev, index);
 	if (irq < 0)
-		return;
+		return irq;
 	ret = request_irq(irq, ane_fw_irq, IRQF_NO_AUTOEN, "ane-h17", b);
 	if (ret) {
 		dev_warn(&b->pdev->dev, "H17 ANE: interrupt %d: %d\n", irq, ret);
-		return;
+		return ret;
 	}
 	/* Set only once the line is ours: a failed request leaves it alone. */
 	irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
+	b->irq_lines[index] = irq;
+	return irq;
+}
+
+/* irq_wait_switch: every line, each masked, then irq_wait's one is active. */
+static void ane_fw_irq_init_switch(struct ane_fw_backend *b)
+{
+	int i, count = ane_fw_irq_count(b), taken = 0;
+
+	if (b->irq_taken)
+		return;
+	b->irq_taken = true;
+	for (i = 0; i < count; i++)
+		if (ane_fw_irq_take(b, i) >= 0)
+			taken++;
+	dev_info(&b->pdev->dev, "H17 ANE: irq_wait_switch: %d of %d interrupts taken\n",
+		 taken, count);
+	if (irq_wait < 0)
+		return;
+	if (irq_wait >= count || b->irq_lines[irq_wait] < 0) {
+		dev_warn(&b->pdev->dev, "H17 ANE: irq_wait %d: no such interrupt\n", irq_wait);
+		return;
+	}
+	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		WRITE_ONCE(b->irq, b->irq_lines[irq_wait]);
+		b->irq_index = irq_wait;
+	}
+	dev_info(&b->pdev->dev, "H17 ANE: firmware waits may also end on interrupt %d (index %d)\n",
+		 b->irq_lines[irq_wait], irq_wait);
+}
+
+static void ane_fw_irq_init(struct ane_fw_backend *b)
+{
+	int irq;
+
+	if (irq_wait_switch) {
+		ane_fw_irq_init_switch(b);
+		return;
+	}
+	if (irq_wait < 0 || b->irq >= 0)
+		return;
+	if (irq_wait >= ane_fw_irq_count(b)) {
+		dev_warn(&b->pdev->dev, "H17 ANE: irq_wait %d: no such interrupt\n", irq_wait);
+		return;
+	}
+	irq = ane_fw_irq_take(b, irq_wait);
+	if (irq < 0)
+		return;
 	scoped_guard(spinlock_irqsave, &b->irq_lock)
 		WRITE_ONCE(b->irq, irq);
 	dev_info(&b->pdev->dev, "H17 ANE: firmware waits may also end on interrupt %d (index %d)\n",
@@ -3197,6 +3281,50 @@ static int ane_fw_gate_hold_set(void *data, u64 val)
 DEFINE_DEBUGFS_ATTRIBUTE(ane_fw_gate_hold_fops, ane_fw_gate_hold_get,
 			 ane_fw_gate_hold_set, "%llu\n");
 
+/*
+ * <debugfs>/ane-h17/<dev>/irq_index (irq_wait_switch only): the line whose
+ * interrupt may end firmware wait sleeps, by index, or -1 to poll only. A
+ * switch is refused (-EBUSY) while a wait sleeps on the line, and returns
+ * only once no handler of the line it left still runs.
+ */
+static int ane_fw_irq_index_get(void *data, u64 *val)
+{
+	struct ane_fw_backend *b = data;
+
+	guard(spinlock_irqsave)(&b->irq_lock);
+	*val = b->irq_index;
+	return 0;
+}
+
+static int ane_fw_irq_index_set(void *data, u64 val)
+{
+	struct ane_fw_backend *b = data;
+	s64 index = (s64)val;
+	int irq = -1, old = -1;
+
+	if (index < -1 || index >= ane_fw_irq_count(b))
+		return -EINVAL;
+	if (index >= 0) {
+		irq = b->irq_lines[index];
+		if (irq < 0)
+			return -ENXIO;
+	}
+	guard(mutex)(&b->irq_switch_lock);
+	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		if (b->irq_sleepers || b->irq_armed)
+			return -EBUSY;
+		old = b->irq;
+		WRITE_ONCE(b->irq, irq);
+		b->irq_index = index;
+	}
+	if (old >= 0 && old != irq)
+		synchronize_irq(old);
+	dev_info(&b->pdev->dev, "H17 ANE: firmware wait interrupt now index %d\n", (int)index);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE_SIGNED(ane_fw_irq_index_fops, ane_fw_irq_index_get,
+				ane_fw_irq_index_set, "%lld\n");
+
 static void ane_fw_debugfs(struct ane_fw_backend *b)
 {
 	struct dentry *root = debugfs_lookup("ane-h17", NULL), *dir;
@@ -3211,6 +3339,8 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 	/* irq_wait: sleeps the interrupt ended, against sleeps that ran out. */
 	debugfs_create_u64("irq_wakeups", 0400, dir, &b->irq_wakeups);
 	debugfs_create_u64("irq_timeouts", 0400, dir, &b->irq_timeouts);
+	if (irq_wait_switch)
+		debugfs_create_file_unsafe("irq_index", 0600, dir, b, &ane_fw_irq_index_fops);
 	if (bridge_record)
 		debugfs_create_file("bridge", 0400, dir, b, &ane_fw_bridge_fops);
 	/* Hung-request recoveries (ane_fw_hung()), at runtime or by a sleep. */
@@ -3552,8 +3682,9 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 		iounmap(b->pmgr);
 	if (b->gate)
 		iounmap(b->gate);
-	if (b->irq >= 0)
-		free_irq(b->irq, b);
+	for (i = 0; i < ANE_FW_IRQ_LINES; i++)
+		if (b->irq_lines[i] >= 0)
+			free_irq(b->irq_lines[i], b);
 	apple_clpc_ane_put(b->clpc);
 	put_device(&b->pdev->dev);
 	kfree(b);
@@ -3601,7 +3732,11 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	mutex_init(&b->window_lock);
 	mutex_init(&b->lock);
 	b->irq = -1;
+	b->irq_index = -1;
+	for (i = 0; i < ANE_FW_IRQ_LINES; i++)
+		b->irq_lines[i] = -1;
 	spin_lock_init(&b->irq_lock);
+	mutex_init(&b->irq_switch_lock);
 	init_waitqueue_head(&b->irq_wq);
 	spin_lock_init(&b->bridge_lock);
 	INIT_LIST_HEAD(&b->mappings);

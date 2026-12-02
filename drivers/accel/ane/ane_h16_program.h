@@ -386,7 +386,6 @@ struct ane_h16_session {
 	u32 dsid;
 	int error;
 	/* All admission, transport and completion state is under lock. */
-	unsigned int depth;
 	unsigned int active;
 	unsigned int mapping;
 	unsigned int running;

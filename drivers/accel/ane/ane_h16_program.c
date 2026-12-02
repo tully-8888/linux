@@ -608,9 +608,36 @@ int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 }
 EXPORT_SYMBOL_GPL(ane_h16_custom_bars);
 
-/* Read-only after module load: use depth 1 for the throughput A/B baseline. */
+/*
+ * Local diagnostic: writable at runtime for the throughput A/B, use depth 1
+ * for the baseline. h16_available() reads it on every acquire, so a new
+ * value applies to the next one; lowering it below the requests already
+ * active only holds new ones until enough of those end.
+ */
+static int execute_depth_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int depth;
+	int ret = kstrtouint(val, 0, &depth);
+
+	if (ret)
+		return ret;
+	if (depth < 1 || depth > 4)
+		return -EINVAL;
+	/*
+	 * Admission waiters are not woken here: change the depth only while
+	 * no request runs, as the A/B runner does.
+	 */
+	WRITE_ONCE(*(unsigned int *)kp->arg, depth);
+	return 0;
+}
+
+static const struct kernel_param_ops execute_depth_ops = {
+	.set = execute_depth_set,
+	.get = param_get_uint,
+};
+
 static unsigned int execute_depth = 2;
-module_param(execute_depth, uint, 0444);
+module_param_cb(execute_depth, &execute_depth_ops, &execute_depth, 0644);
 MODULE_PARM_DESC(execute_depth, "Maximum concurrent EXECUTEs (1-4, default 2)");
 
 static void h16_gate_work(struct work_struct *work);
@@ -656,7 +683,6 @@ static int h16_session_init(struct ane_h16_session *s, struct ane_fw_transport *
 	s->timeout_ns = timeout_ns;
 	s->dsid = ANE_H16_MCACHE_DSID;
 	s->settle_ns = ANE_H16_SETTLE_QUIET_NS;
-	s->depth = clamp(execute_depth, 1U, 4U);
 	mutex_init(&s->load_lock);
 	init_waitqueue_head(&s->wake);
 	INIT_LIST_HEAD(&s->deferred);
@@ -2055,7 +2081,8 @@ EXPORT_SYMBOL_GPL(ane_h16_program_lost);
 static bool h16_available(struct ane_h16_session *s, struct ane_h16_program *p)
 {
 	return !READ_ONCE(s->asleep) && !READ_ONCE(s->draining) &&
-	       !READ_ONCE(p->executing) && READ_ONCE(s->active) < s->depth;
+	       !READ_ONCE(p->executing) &&
+	       READ_ONCE(s->active) < READ_ONCE(execute_depth);
 }
 
 enum h16_acquire_mode {
