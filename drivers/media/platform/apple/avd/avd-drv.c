@@ -121,8 +121,12 @@ void fill_ix_comp(struct avd_comp *comp, u32 depth, u32 width, u32 height)
  * avd_buf_cleanup() forgets the timestamp of a buffer whose memory goes away
  * and waits for its pins, so a buffer found here keeps the memory holding its
  * picture until the frame retires. Returns NULL for a missing reference.
+ * @gen gets the generation of the buffer's memory, see avd_buf_cleanup().
+ * CAPTURE CREATE_BUFS holds the queue mutex too, so vb2 never frees a buffer
+ * it fails to allocate while this walks the queue.
  */
-struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp)
+struct vb2_buffer *avd_find_ref_gen(struct avd_ctx *ctx, u64 timestamp,
+				    u32 *gen)
 {
 	struct avd_frame *f = ctx->dev->building;
 	struct avd_decoded_buffer *buf;
@@ -153,9 +157,18 @@ struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp)
 			}
 		}
 	}
+	/* Read with the lookup: a later change of the memory changes it. */
+	*gen = vb ? vb2_to_avd_decoded_buf(vb)->gen : 0;
 	spin_unlock(&ctx->ref_lock);
 
 	return vb;
+}
+
+struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp)
+{
+	u32 gen;
+
+	return avd_find_ref_gen(ctx, timestamp, &gen);
 }
 
 /* A missing reference reads the destination buffer instead. */
@@ -184,18 +197,6 @@ void avd_frame_put_refs(struct avd_frame *f)
 	spin_unlock(&ctx->ref_lock);
 	if (wake)
 		wake_up_all(&ctx->ref_wait);
-}
-
-/* Changes whenever a CAPTURE buffer of @ctx loses its memory. */
-u32 avd_ref_gen(struct avd_ctx *ctx)
-{
-	u32 gen;
-
-	spin_lock(&ctx->ref_lock);
-	gen = ctx->ref_gen;
-	spin_unlock(&ctx->ref_lock);
-
-	return gen;
 }
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments)

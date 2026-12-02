@@ -82,10 +82,11 @@ struct avd_bank {
 	u32 last_mb;
 	/* the size of the held picture, set by its first slice */
 	struct avd_h264_pic_size pic;
-	/* DPB and reference generation of the held picture's first slice */
+	/* DPB of the held picture's first slice, and the buffers it found */
 	u64 ref_ts[V4L2_H264_NUM_DPB_ENTRIES];
 	unsigned int ref_valid;
-	u32 ref_gen;
+	struct avd_decoded_buffer *ref_buf[V4L2_H264_NUM_DPB_ENTRIES];
+	u32 ref_gen[V4L2_H264_NUM_DPB_ENTRIES];
 
 	struct avd_h264_bufs {
 		/* VP to PP instruction FIFO for pictures of this bank */
@@ -186,28 +187,37 @@ static bool avd_h264_cap_backed(struct avd_ctx *ctx, struct vb2_buffer *vb)
  * found, and each slice's colocated MV address is a DPB entry. The last
  * slice submits them all but pins only the references it finds itself. Those
  * are the same buffers, with the same memory, only while every slice names
- * the DPB of the first one and no CAPTURE buffer of the context lost its
- * memory since the first slice looked its references up.
+ * the DPB of the first one and finds each entry in the buffer, and the
+ * generation of its memory, that the first slice found.
  */
 static bool avd_h264_held_refs_kept(struct avd_ctx *ctx, struct avd_bank *bank,
 				    const struct avd_h264_run *run, bool first)
 {
 	const struct v4l2_h264_dpb_entry *dpb = run->decode_params->dpb;
+	struct avd_decoded_buffer *buf;
+	struct vb2_buffer *vb;
 	unsigned int valid = 0;
+	u32 gen;
 
 	for (int i = 0; i < ARRAY_SIZE(run->decode_params->dpb); i++) {
 		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
 			continue;
 		valid |= 1U << i;
-		if (first)
+		vb = avd_find_ref_gen(ctx, dpb[i].reference_ts, &gen);
+		buf = vb ? vb2_to_avd_decoded_buf(vb) : NULL;
+		if (first) {
 			bank->ref_ts[i] = dpb[i].reference_ts;
-		else if (bank->ref_ts[i] != dpb[i].reference_ts)
+			bank->ref_buf[i] = buf;
+			bank->ref_gen[i] = gen;
+		} else if (bank->ref_ts[i] != dpb[i].reference_ts ||
+			   bank->ref_buf[i] != buf || bank->ref_gen[i] != gen) {
 			return false;
+		}
 	}
 	if (first)
 		bank->ref_valid = valid;
 
-	return valid == bank->ref_valid && avd_ref_gen(ctx) == bank->ref_gen;
+	return valid == bank->ref_valid;
 }
 
 /* sorry for the formatting */
@@ -864,6 +874,37 @@ static void avd_h264_drop_bank_slices(struct avd_ctx *ctx, struct avd_bank *bank
 	bank->last_mb = 0;
 }
 
+/*
+ * CAPTURE stopped: vb2 returned the held picture's destination and forgot the
+ * timestamps of its references, so the slices still to come could not pin
+ * the references its header names. Drop the picture and its program.
+ */
+static void avd_h264_cap_stop(struct avd_ctx *ctx)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct vb2_queue *q = &ctx->fh.m2m_ctx->cap_q_ctx.q;
+	struct avd_bank *bank;
+	unsigned int i, id;
+
+	if (!h264_ctx)
+		return;
+	bank = h264_ctx->b;
+	if (!bank->busy || bank->submitted)
+		return;
+
+	id = bank - h264_ctx->bank + 1;
+	for (i = 0; i < q->max_num_buffers; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+
+		if (vb && vb2_to_avd_decoded_buf(vb)->bank == id)
+			vb2_to_avd_decoded_buf(vb)->bank = 0;
+	}
+	avd_h264_drop_bank_slices(ctx, bank);
+	bank->busy = false;
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
+}
+
 static void avd_h264_stop(struct avd_ctx *ctx)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
@@ -1441,7 +1482,6 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		if (ret)
 			goto err_free_jobs;
 		h264_ctx->b->pic = pic;
-		h264_ctx->b->ref_gen = avd_ref_gen(ctx);
 	}
 
 	if (!h264_ctx->b->busy || h264_ctx->b->submitted ||
@@ -1654,6 +1694,7 @@ const struct avd_coded_fmt_ops avd_h264_fmt_ops = {
 	.adjust_decoded_fmt = avd_h264_adjust_decoded_fmt,
 	.start = avd_h264_start,
 	.stop = avd_h264_stop,
+	.cap_stop = avd_h264_cap_stop,
 	.done = avd_h264_done,
 	.run = avd_h264_run,
 	.submit = avd_h264_submit,
