@@ -358,14 +358,21 @@ static bool avd_av1_depends(const struct v4l2_ctrl_av1_frame *frame,
 static bool avd_av1_tail_busy(const struct avd_av1_stream *av1_ctx,
 			      const struct avd_decoded_buffer *dst)
 {
+	/* Two CAPTURE indices may share one DMA-BUF, and so one tail. */
+	const struct dma_buf *dbuf = dst->base.vb.vb2_buf.planes[0].dbuf;
+
 	for (unsigned int i = 0; i < av1_ctx->nbanks; i++) {
 		const struct avd_av1_bank *bank = &av1_ctx->bank[i];
 
 		if (!READ_ONCE(bank->busy))
 			continue;
-		for (unsigned int j = 0; j < bank->num_tail_refs; j++)
-			if (bank->tail_refs[j] == dst)
+		for (unsigned int j = 0; j < bank->num_tail_refs; j++) {
+			const struct avd_decoded_buffer *ref = bank->tail_refs[j];
+
+			if (ref == dst ||
+			    (dbuf && ref->base.vb.vb2_buf.planes[0].dbuf == dbuf))
 				return true;
+		}
 	}
 	return false;
 }
