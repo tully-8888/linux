@@ -1004,6 +1004,8 @@ struct apple_dcp {
 	bool pq_requested;
 	bool output_pq;
 	bool output_hdr;
+	/* HLG output fed with PQ frames (ext_pq_as_hlg), set at the mode set */
+	bool hlg_from_pq;
 	bool output_edr;
 	bool edr_sent;
 	/*

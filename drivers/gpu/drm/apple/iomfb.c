@@ -3500,9 +3500,21 @@ dcp_crtc_connector_state(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	return conn_state;
 }
 
-/* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
-u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
-		 struct drm_atomic_commit *commit)
+/*
+ * On firmware 27.2 an external PQ output shows the compositor's PQ frames
+ * redder and harsher than the same frames converted to HLG by the DCP.
+ * With this set, an external display that is asked for PQ gets an HLG
+ * colour mode and the DCP converts the PQ frames.  Read-only at run time:
+ * the atomic check and the mode set must see the same value.
+ */
+static bool ext_pq_as_hlg;
+module_param(ext_pq_as_hlg, bool, 0444);
+MODULE_PARM_DESC(ext_pq_as_hlg,
+		 "Drive external PQ requests as HLG, the DCP converts the frames");
+
+/* The EOTF the compositor encodes for @crtc, an HDMI_EOTF_* value. */
+u8 dcp_crtc_frame_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		       struct drm_atomic_commit *commit)
 {
 	const struct drm_connector_state *conn_state =
 		dcp_crtc_connector_state(dcp, crtc, commit);
@@ -3512,6 +3524,18 @@ u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		return HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
 	hdr = conn_state->hdr_output_metadata->data;
 	return hdr->hdmi_metadata_type1.eotf;
+}
+
+/* The EOTF the display on @crtc is driven with, an HDMI_EOTF_* value. */
+u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		 struct drm_atomic_commit *commit)
+{
+	u8 eotf = dcp_crtc_frame_eotf(dcp, crtc, commit);
+
+	if (eotf == HDMI_EOTF_SMPTE_ST2084 && !dcp_has_panel(dcp) &&
+	    READ_ONCE(ext_pq_as_hlg))
+		return HDMI_EOTF_BT_2100_HLG;
+	return eotf;
 }
 
 /*
@@ -4049,6 +4073,9 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	}
 
 	dcp_crtc_color_request(dcp, crtc, commit, &dcp->color_req);
+	WRITE_ONCE(dcp->hlg_from_pq,
+		   dcp->color_req.eotf == HDMI_EOTF_BT_2100_HLG &&
+		   dcp_crtc_frame_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084);
 	dcp->pq_requested = dcp->color_req.eotf == HDMI_EOTF_SMPTE_ST2084;
 	dcp->output_edr = dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
 			  dcp_crtc_bt2020(dcp, crtc, commit);
