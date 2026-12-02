@@ -4910,7 +4910,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			} else if (dcp->output_hdr &&
 				   dcp->active_color.eotf == DCP_EOTF_BT_2100) {
 				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
-				req->surf[l].base.xfer_func = DCP_XFER_FUNC_HLG;
+				/* PQ frames on an HLG output: the DCP converts them. */
+				req->surf[l].base.xfer_func =
+					READ_ONCE(dcp->hlg_from_pq) ?
+						DCP_XFER_FUNC_PQ : DCP_XFER_FUNC_HLG;
 			} else if (!dcp_has_panel(dcp) &&
 				   dcp->active_color.score >= 0) {
 				switch (dcp->active_color.colorimetry) {
