@@ -523,6 +523,21 @@ out:
 }
 
 /*
+ * Write every SOC-DEV-DVFS request held while the PMP could not take it, after
+ * the power requests. Called with the report's lock held.
+ */
+static void apple_pmp_report_dvfs_replay(struct apple_pmp_report *rep)
+{
+	const struct apple_pmp_report_offsets *offs = rep->offsets;
+	unsigned int i;
+
+	for (i = 0; rep->dvfs_shadow && i < offs->dvfs_count; i++)
+		if (rep->dvfs_shadow[i])
+			writeq(rep->dvfs_shadow[i],
+			       rep->base + offs->update + 8 * (offs->dvfs_first + i));
+}
+
+/*
  * Wait for the PMP to run, then hand it every request made so far, as macOS
  * does for each PMP-notified device that is already powered on.
  */
@@ -548,6 +563,9 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 	val = readq(rep->base + offs->tgt_read);
 	val = apple_pmp_request_word(val, rep->known, rep->shadow);
 	writeq(val, rep->base + offs->tgt_write);
+	/* A wake before this work ran has already handed them over. */
+	if (rep->defer)
+		apple_pmp_report_dvfs_replay(rep);
 	want = rep->shadow;
 	WRITE_ONCE(rep->defer, false);
 	spin_unlock_irqrestore(&rep->lock, flags);
@@ -625,7 +643,6 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 {
 	struct apple_pmp_report *rep;
 	unsigned long flags;
-	unsigned int i;
 	u64 val, want;
 
 	guard(mutex)(&apple_pmp_reports_lock);
@@ -638,10 +655,7 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 		val = lost_power ? rep->sleep_request : readq(rep->base + offs->tgt_read);
 		writeq(apple_pmp_request_word(val, rep->known, rep->shadow),
 		       rep->base + offs->tgt_write);
-		for (i = 0; rep->dvfs_shadow && i < offs->dvfs_count; i++)
-			if (rep->dvfs_shadow[i])
-				writeq(rep->dvfs_shadow[i],
-				       rep->base + offs->update + 8 * (offs->dvfs_first + i));
+		apple_pmp_report_dvfs_replay(rep);
 		want = rep->shadow;
 		WRITE_ONCE(rep->defer, false);
 		spin_unlock_irqrestore(&rep->lock, flags);
