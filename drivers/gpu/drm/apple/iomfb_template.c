@@ -299,6 +299,8 @@ struct dcp_wait_cookie {
 	struct kref refcount;
 	struct completion done;
 	u32 status;
+	/* set_power_state: the first word of the reply, kept for the log */
+	u32 power_state;
 	bool replied;
 };
 
@@ -2811,6 +2813,7 @@ static void complete_set_powerstate(struct apple_dcp *dcp, void *out,
 	struct dcp_wait_cookie *wait = cookie;
 
 	if (wait) {
+		WRITE_ONCE(wait->power_state, resp ? resp->unkint : ~0U);
 		WRITE_ONCE(wait->status, resp ? resp->ret : ~0U);
 		complete(&wait->done);
 		kref_put(&wait->refcount, release_wait_cookie);
@@ -3204,7 +3207,10 @@ close_client:
 			dcp_release_all_retained_framebuffers(dcp);
 			WRITE_ONCE(dcp->pipe_off, true);
 		} else {
-			dev_warn(dcp->dev, "scanout stop was not confirmed\n");
+			dev_warn(dcp->dev,
+				 "scanout stop was not confirmed: reply %#x result %#x\n",
+				 READ_ONCE(poff_cookie->power_state),
+				 READ_ONCE(poff_cookie->status));
 		}
 	}
 
