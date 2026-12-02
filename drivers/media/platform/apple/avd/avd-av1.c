@@ -2179,6 +2179,7 @@ static void avd_av1_adjust_decoded_fmt(struct avd_ctx *ctx,
 static bool avd_av1_dst_reuse_ordered(struct avd_ctx *ctx,
 				      const struct avd_decoded_buffer *dst)
 {
+	/* Pairs with the release of ctx->priv in avd_av1_run() and _start(). */
 	struct avd_av1_ctx *codec = smp_load_acquire(&ctx->priv);
 
 	return codec && codec->stream->nbanks > 1 &&
