@@ -698,7 +698,9 @@ static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
 static bool data_tx_open(struct centauri_t6050_wifi *wifi)
 {
 	return READ_ONCE(wifi->connected) && !READ_ONCE(wifi->stopping) &&
-	       !READ_ONCE(wifi->tx_paused) && netif_running(wifi->netdev);
+	       !READ_ONCE(wifi->tx_paused) &&
+	       !READ_ONCE(wifi->command_failed) &&
+	       netif_running(wifi->netdev);
 }
 
 /*
@@ -843,6 +845,17 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	struct sk_buff *skb;
 	int done;
 
+	/*
+	 * Budget 0 is netpoll, possibly with interrupts off over a holder of
+	 * the lock: reap TX only if the lock is free, and leave RX alone.
+	 */
+	if (!budget) {
+		if (spin_trylock(&wifi->data_tx_lock)) {
+			data_tx_run(wifi);
+			spin_unlock(&wifi->data_tx_lock);
+		}
+		return 0;
+	}
 	/* NAPI runs with bottom halves off: the plain lock calls suffice. */
 	spin_lock(&wifi->data_tx_lock);
 	data_tx_run(wifi);
@@ -918,10 +931,15 @@ static void data_unquiesce(struct centauri_t6050_wifi *wifi)
 		data_rx_schedule(wifi);
 }
 
-/* Drop the frames waiting for a TX slot. */
+/*
+ * Stop the queue and drop the frames waiting for a TX slot, in one critical
+ * section, so that a TX batch that saw the link open cannot wake the queue
+ * after this.
+ */
 static void data_tx_flush(struct centauri_t6050_wifi *wifi)
 {
 	spin_lock_bh(&wifi->data_tx_lock);
+	netif_stop_queue(wifi->netdev);
 	skb_queue_purge(&wifi->data_tx_queue);
 	spin_unlock_bh(&wifi->data_tx_lock);
 }
@@ -1034,10 +1052,13 @@ refill:
 /* Caller holds wifi->lock. Unknown completion keeps DMA payloads owned. */
 static void command_fault(struct centauri_t6050_wifi *wifi)
 {
-	wifi->command_failed = true;
+	/* Under the TX lock: a running TX batch ends before the queue stops. */
+	spin_lock_bh(&wifi->data_tx_lock);
+	WRITE_ONCE(wifi->command_failed, true);
+	netif_stop_queue(wifi->netdev);
+	spin_unlock_bh(&wifi->data_tx_lock);
 	wifi->configured = false;
 	wifi->data_failed = true;
-	netif_stop_queue(wifi->netdev);
 	if (smp_load_acquire(&wifi->irq_ready))
 		schedule_work(&wifi->link_work);
 }
@@ -2479,6 +2500,12 @@ static void connect_worker(struct work_struct *work)
 	     ret == -ENOTCONN))
 		join_avoid_6ghz(wifi);
 	wifi->connecting = false;
+	/*
+	 * The station counters start before the data paths see the link, so
+	 * that no frame counted after the publish lands in the baseline.
+	 */
+	if (status == WLAN_STATUS_SUCCESS)
+		wifi->station_start = wifi->netdev->stats;
 	WRITE_ONCE(wifi->connected, status == WLAN_STATUS_SUCCESS);
 	wifi->station_signal_valid = false;
 	if (wifi->connected) {
@@ -2486,7 +2513,6 @@ static void connect_worker(struct work_struct *work)
 			wifi->avoid_valid = false;
 		wifi->connected_at = jiffies;
 		wifi->station_signal_at = jiffies - HZ;
-		wifi->station_start = wifi->netdev->stats;
 	}
 
 	if (command_payload_consumed(wifi, slot))
@@ -4032,6 +4058,8 @@ static int net_stop(struct net_device *netdev)
 	/* The link worker drops what arrives from now on. */
 	WRITE_ONCE(wifi->rx_napi_on, false);
 	napi_disable(&wifi->rx_napi);
+	/* A poll cut short by the disable can leave frames: repost them. */
+	data_kick(wifi);
 	return 0;
 }
 
@@ -4050,8 +4078,17 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 		netif_stop_queue(netdev);
 		return NETDEV_TX_BUSY;
 	}
-	/* The stack calls this with bottom halves off. */
-	spin_lock(&wifi->data_tx_lock);
+	/*
+	 * The stack calls this with bottom halves off. Netpoll can call it
+	 * with interrupts off, on a CPU whose process context holds the lock
+	 * (spin_lock_bh): never spin there.
+	 */
+	if (unlikely(irqs_disabled())) {
+		if (!spin_trylock(&wifi->data_tx_lock))
+			return NETDEV_TX_BUSY;
+	} else {
+		spin_lock(&wifi->data_tx_lock);
+	}
 	if (!READ_ONCE(wifi->connected)) {
 		spin_unlock(&wifi->data_tx_lock);
 		netdev->stats.tx_dropped++;
