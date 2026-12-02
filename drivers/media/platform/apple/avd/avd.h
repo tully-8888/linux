@@ -158,6 +158,14 @@ struct avd_decoded_buffer {
 	unsigned int pins;
 	/* Changes whenever the buffer loses its memory, under avd_ctx.ref_lock */
 	u32 gen;
+	/*
+	 * The picture this buffer holds, found by avd_find_ref() while
+	 * published, under avd_ctx.ref_lock. ref_node is on avd_ctx.refs only
+	 * while published is set.
+	 */
+	bool published;
+	u64 ref_ts;
+	struct list_head ref_node;
 
 	union {
 		struct avd_vp9_decoded_buffer_info vp9;
@@ -175,6 +183,12 @@ vb2_to_avd_decoded_buf(struct vb2_buffer *buf)
 struct vb2_buffer *avd_find_ref_gen(struct avd_ctx *ctx, u64 timestamp,
 				    u32 *gen);
 struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp);
+void avd_ref_publish(struct avd_ctx *ctx, struct avd_decoded_buffer *buf,
+		     u64 timestamp);
+void avd_ref_forget(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
+void avd_ref_withdraw_all(struct avd_ctx *ctx);
+u32 avd_ref_buf_gen(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
+bool avd_ref_buf_pinned(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf);
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp);
 void avd_frame_put_refs(struct avd_frame *f);
@@ -388,6 +402,8 @@ struct avd_ctx {
 	/* Reference pins of the CAPTURE buffers, see avd_find_ref(). */
 	spinlock_t ref_lock;
 	wait_queue_head_t ref_wait;
+	/* Published CAPTURE pictures, under ref_lock */
+	struct list_head refs;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);

@@ -921,28 +921,6 @@ static int avd_enum_capture_fmt(struct file *file, void *priv,
 	return 0;
 }
 
-/*
- * vb2 adds a new buffer to the queue before it allocates the buffer's
- * memory, and frees it again when that fails. The submit worker walks the
- * CAPTURE queue for references under the queue mutex, see avd_find_ref(),
- * so add CAPTURE buffers under it too.
- */
-static int avd_create_bufs(struct file *file, void *priv,
-			   struct v4l2_create_buffers *create)
-{
-	struct avd_ctx *ctx = file_to_ctx(file);
-	int ret;
-
-	if (!V4L2_TYPE_IS_CAPTURE(create->format.type))
-		return v4l2_m2m_ioctl_create_bufs(file, priv, create);
-
-	mutex_lock(&ctx->dev->queue_mutex);
-	ret = v4l2_m2m_ioctl_create_bufs(file, priv, create);
-	mutex_unlock(&ctx->dev->queue_mutex);
-
-	return ret;
-}
-
 const struct v4l2_ioctl_ops avd_ioctl_ops = {
 	.vidioc_querycap = avd_querycap,
 	.vidioc_enum_framesizes = avd_enum_framesizes,
@@ -961,7 +939,7 @@ const struct v4l2_ioctl_ops avd_ioctl_ops = {
 	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
-	.vidioc_create_bufs = avd_create_bufs,
+	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 
 	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
@@ -1084,10 +1062,9 @@ static void avd_buf_cleanup(struct vb2_buffer *vb)
 	if (!V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type))
 		return;
 
-	spin_lock(&ctx->ref_lock);
+	/* vb2's flag; avd_find_ref() looks only at the published timestamp. */
 	vb->copied_timestamp = 0;
-	buf->gen++;
-	spin_unlock(&ctx->ref_lock);
+	avd_ref_forget(ctx, buf);
 
 	wait_event(ctx->ref_wait, !READ_ONCE(buf->pins));
 	memset(&buf->comp, 0, sizeof(buf->comp));
@@ -1198,11 +1175,14 @@ static void avd_stop_streaming(struct vb2_queue *q)
 		/* Drop a job table left over from a frame that never finished. */
 		kvfree(ctx->job.segments);
 		ctx->job.segments = NULL;
-	} else if (ctx->coded_fmt_desc && ctx->coded_fmt_desc->ops->cap_stop) {
-		/* vb2 forgets every CAPTURE timestamp a held picture refers to. */
-		mutex_lock(&ctx->dev->queue_mutex);
-		ctx->coded_fmt_desc->ops->cap_stop(ctx);
-		mutex_unlock(&ctx->dev->queue_mutex);
+	} else {
+		/* vb2 forgets every CAPTURE timestamp after this returns. */
+		avd_ref_withdraw_all(ctx);
+		if (ctx->coded_fmt_desc && ctx->coded_fmt_desc->ops->cap_stop) {
+			mutex_lock(&ctx->dev->queue_mutex);
+			ctx->coded_fmt_desc->ops->cap_stop(ctx);
+			mutex_unlock(&ctx->dev->queue_mutex);
+		}
 	}
 
 	avd_m2m_queue_cleanup(q, VB2_BUF_STATE_ERROR);
@@ -1293,6 +1273,7 @@ void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 				    run->setup_err);
 
 	v4l2_m2m_buf_copy_metadata(run->bufs.src, run->bufs.dst);
+	avd_ref_publish(ctx, dst, run->bufs.src->vb2_buf.timestamp);
 }
 
 void avd_run_postamble(struct avd_ctx *ctx, struct avd_run *run)

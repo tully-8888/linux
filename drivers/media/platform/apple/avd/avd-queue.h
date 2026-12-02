@@ -60,8 +60,16 @@ struct avd_frame {
 	bool vp_retired;
 	/* VP to PP instruction FIFO for this frame (open backends). */
 	dma_addr_t fifo_iova;
-	/* CAPTURE buffers this frame reads as references, pinned until retire. */
-	struct avd_decoded_buffer *refs[AVD_MAX_REFS];
+	/*
+	 * Reference timestamps this frame resolved, each once, and the CAPTURE
+	 * buffer (NULL: missing) and generation found. Found buffers stay
+	 * pinned until retire.
+	 */
+	struct avd_frame_ref {
+		u64 ts;
+		u32 gen;
+		struct avd_decoded_buffer *buf;
+	} refs[AVD_MAX_REFS];
 	unsigned int num_refs;
 };
 

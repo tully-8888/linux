@@ -387,15 +387,25 @@ static void avd_queue_submit_work(struct work_struct *work)
 	struct avd_ctx *ctx = container_of(work, struct avd_ctx, submit_work);
 	struct avd_dev *avd = ctx->dev;
 	const struct avd_codec_frame_ops *ops = ctx->coded_fmt_desc->frame_ops;
+	struct vb2_v4l2_buffer *dst;
 	struct avd_frame *f = NULL;
 	unsigned long flags;
 	unsigned int i, inflight, streams;
+	bool dst_pinned;
 	int ret;
 
 	mutex_lock(&avd->queue_mutex);
 	/* A queued retry can outlive drain/abort finishing its m2m dispatch. */
 	if (v4l2_m2m_get_curr_priv(avd->m2m_dev) != ctx)
 		goto unlock;
+	/*
+	 * A requeued CAPTURE buffer can still be a reference of an older frame
+	 * in flight. Writing it, or replacing its timestamp and layout, must
+	 * wait until that frame retires. Pins only drop under queue_mutex, so
+	 * this stays true until the retirement that restarts the deferred job.
+	 */
+	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	dst_pinned = dst && avd_ref_buf_pinned(ctx, dst);
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	if (avd->deferred_ctx == ctx)
 		avd->deferred_ctx = NULL;
@@ -411,7 +421,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 						 VB2_BUF_STATE_ERROR);
 		goto unlock;
 	}
-	if (avd->inflight < avd_max_inflight(avd)) {
+	if (!dst_pinned && avd->inflight < avd_max_inflight(avd)) {
 		for (i = 0; i < AVD_MAX_FRAMES; i++) {
 			if (avd->frames[i].state == AVD_FRAME_FREE) {
 				f = &avd->frames[i];
@@ -420,10 +430,16 @@ static void avd_queue_submit_work(struct work_struct *work)
 		}
 	}
 	if (!f) {
-		/* Keep the m2m job; the worker restarts it when a slot frees. */
+		/*
+		 * Keep the m2m job; the worker restarts it when a frame retires.
+		 * The pinning frame is in flight and its retirement runs the
+		 * worker, so a pinned destination needs no kick, which would
+		 * only restart the job before the pin drops.
+		 */
 		avd->deferred_ctx = ctx;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+		if (!dst_pinned)
+			mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 		goto unlock;
 	}
 	ret = avd_slot_reserve(f, ctx, ++avd->frame_seq);
