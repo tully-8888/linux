@@ -101,7 +101,8 @@ struct centauri_t6050_wifi {
 	struct work_struct link_work;
 	bool irq_ready;
 	struct cfg80211_scan_request *scan_request;
-	struct mutex lock; /* Serializes firmware commands and ring consumers. */
+	/* Serializes firmware commands and the control and event rings. */
+	struct mutex lock;
 
 	u16 main_head, command_head, sequence;
 	u32 rx_seen[5];
@@ -128,6 +129,30 @@ struct centauri_t6050_wifi {
 	u8 bssid[ETH_ALEN], connect_payload[1024], request_ie[256];
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
 	size_t connect_size, request_ie_size, ssid_len;
+	/*
+	 * The data rings run outside wifi->lock, so that a frame never waits
+	 * for a firmware command: frames go out from net_transmit() and come
+	 * in from rx_napi, whose poll also takes the TX completions.
+	 *
+	 * Lock order: wifi->lock, then data_tx_lock or data_rx_lock. The two
+	 * data locks never nest, and wifi->lock is never taken under either.
+	 * data_tx_queue.lock nests inside data_tx_lock, which nests inside the
+	 * stack's TX queue lock (net_transmit()). Hard interrupts take
+	 * none of them; process context takes the data locks with bottom
+	 * halves off.
+	 *
+	 * data_rx_lock: RX post ring 12, RX completion ring 15 and data_rx_*.
+	 * data_tx_lock: TX ring 25, TX completion ring 76, data_tx_queue and
+	 * the other data_tx_* fields.
+	 */
+	spinlock_t data_rx_lock, data_tx_lock;
+	/*
+	 * Set while no data path may touch the rings (see data_quiesce()).
+	 * Written under wifi->lock.
+	 */
+	bool data_paused;
+	/* rx_napi is enabled: the poll owns RX, not the link worker. */
+	bool rx_napi_on;
 	u32 data_rx_received, data_rx_reposted, data_rx_bad;
 	struct sk_buff_head data_tx_queue;
 	u16 data_tx_length[DATA_TX_SLOTS];
@@ -169,9 +194,8 @@ struct centauri_t6050_wifi {
 	u8 avoid_ssid[IEEE80211_MAX_SSID_LEN];
 	size_t avoid_ssid_len;
 	unsigned long avoid_until;
-	/* Received frames wait here for rx_napi, whose poll hands them to GRO. */
+	/* Drains the data RX ring into GRO and reaps the TX completions. */
 	struct napi_struct rx_napi;
-	struct sk_buff_head rx_gro_queue;
 };
 
 static int query_link_status(struct centauri_t6050_wifi *wifi);
@@ -545,43 +569,48 @@ static bool data_rx_frame(const u8 *packet, unsigned int capacity,
 	return *offset <= capacity && *frame_length <= capacity - *offset;
 }
 
-static int rx_poll(struct napi_struct *napi, int budget)
+/*
+ * Whether a data path may touch the rings of @bit in data_rings_open: the
+ * transport is up and nothing is taking it down. Called with the ring's data
+ * lock held, so that data_quiesce() waits for the caller.
+ */
+static bool data_ready(struct centauri_t6050_wifi *wifi, unsigned int bit)
 {
-	struct centauri_t6050_wifi *wifi =
-		container_of(napi, struct centauri_t6050_wifi, rx_napi);
-	struct sk_buff *skb;
-	int done = 0;
-
-	while (done < budget && (skb = skb_dequeue(&wifi->rx_gro_queue))) {
-		napi_gro_receive(napi, skb);
-		done++;
-	}
-	if (done < budget && napi_complete_done(napi, done) &&
-	    !skb_queue_empty(&wifi->rx_gro_queue))
-		napi_schedule(napi);
-	return done;
+	return !READ_ONCE(wifi->data_paused) && !READ_ONCE(wifi->stopping) &&
+	       !READ_ONCE(wifi->transport_paused) &&
+	       !READ_ONCE(wifi->host_sleep_sent) &&
+	       (READ_ONCE(wifi->data_rings_open) & BIT(bit)) &&
+	       readl(wifi->a.bar + 8) == 2;
 }
 
-static void drain_data_rx(struct centauri_t6050_wifi *wifi)
+/*
+ * Take up to @budget frames off the data RX completion ring and post their
+ * buffers back. With @napi the frames go to @frames for GRO; without (the
+ * interface is down) they are dropped. Caller holds data_rx_lock.
+ */
+static int data_rx_collect(struct centauri_t6050_wifi *wifi,
+			   struct napi_struct *napi, int budget,
+			   struct sk_buff_head *frames)
 {
 	u16 head, tail, post;
-	unsigned int processed = 0;
-	struct sk_buff_head frames;
+	int processed = 0;
+	bool deliver;
 
-	__skb_queue_head_init(&frames);
-
-	if (!(wifi->data_rings_open & BIT(4)) || readl(wifi->a.bar + 8) != 2)
-		return;
+	lockdep_assert_held(&wifi->data_rx_lock);
+	if (budget <= 0 || !data_ready(wifi, 4))
+		return 0;
 	head = index_read(wifi, 0, 207);
 	tail = index_read(wifi, 2, 207);
 	post = index_read(wifi, 3, 12);
 	if (head >= DATA_RX_SLOTS || tail >= DATA_RX_SLOTS ||
 	    post >= DATA_RX_SLOTS) {
 		wifi->data_rx_bad++;
-		return;
+		return 0;
 	}
+	deliver = napi && READ_ONCE(wifi->connected) &&
+		  netif_running(wifi->netdev);
 	dma_rmb();
-	while (tail != head && processed < (DATA_RX_SLOTS - 1)) {
+	while (tail != head && processed < budget) {
 		u8 *completion = wifi->a.window + 0x240000 + tail * 32;
 		u32 header = get_unaligned_le32(completion);
 		u32 info = get_unaligned_le32(completion + 4);
@@ -603,15 +632,14 @@ static void drain_data_rx(struct centauri_t6050_wifi *wifi)
 		packet = wifi->a.window + buffer;
 
 		wifi->data_rx_received++;
-		if (wifi->connected && netif_running(wifi->netdev)) {
+		if (deliver) {
 			u32 footer = get_unaligned_le32(completion + 12);
 			unsigned int offset, frame_length;
 			struct sk_buff *skb = NULL;
 
 			if (data_rx_frame(packet, 4096, length, footer, &offset,
 					  &frame_length))
-				skb = netdev_alloc_skb_ip_align(wifi->netdev,
-								frame_length);
+				skb = napi_alloc_skb(napi, frame_length);
 			if (skb) {
 				skb_put_data(skb, packet + offset,
 					     frame_length);
@@ -620,7 +648,7 @@ static void drain_data_rx(struct centauri_t6050_wifi *wifi)
 				skb->ip_summed = CHECKSUM_NONE;
 				wifi->netdev->stats.rx_packets++;
 				wifi->netdev->stats.rx_bytes += frame_length;
-				__skb_queue_tail(&frames, skb);
+				__skb_queue_tail(frames, skb);
 			} else {
 				wifi->netdev->stats.rx_dropped++;
 			}
@@ -643,19 +671,14 @@ static void drain_data_rx(struct centauri_t6050_wifi *wifi)
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1050);
 	}
-	/*
-	 * Hand the batch to the NAPI context, so that GRO coalesces a flow's
-	 * segments (and TCP acknowledges each coalesced run once, not every
-	 * other segment) before they reach the stack.
-	 */
-	if (!skb_queue_empty(&frames)) {
-		spin_lock_bh(&wifi->rx_gro_queue.lock);
-		skb_queue_splice_tail_init(&frames, &wifi->rx_gro_queue);
-		spin_unlock_bh(&wifi->rx_gro_queue.lock);
-		local_bh_disable();
-		napi_schedule(&wifi->rx_napi);
-		local_bh_enable();
-	}
+	return processed;
+}
+
+/* Whether the data RX completion ring holds frames; a hint, without a lock. */
+static bool data_rx_pending(struct centauri_t6050_wifi *wifi)
+{
+	return (READ_ONCE(wifi->data_rings_open) & BIT(4)) &&
+	       index_read(wifi, 0, 207) != index_read(wifi, 2, 207);
 }
 
 static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
@@ -671,14 +694,25 @@ static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
 	return true;
 }
 
-static void drain_data_tx(struct centauri_t6050_wifi *wifi)
+/* Whether a TX path may post frames now. */
+static bool data_tx_open(struct centauri_t6050_wifi *wifi)
+{
+	return READ_ONCE(wifi->connected) && !READ_ONCE(wifi->stopping) &&
+	       !READ_ONCE(wifi->tx_paused) && netif_running(wifi->netdev);
+}
+
+/*
+ * Reap the TX completions, then post the queued frames that fit. Caller holds
+ * data_tx_lock. Every step is a memory or MMIO access; nothing here sleeps.
+ */
+static void data_tx_run(struct centauri_t6050_wifi *wifi)
 {
 	u16 head, tail, post;
 	unsigned int budget = DATA_TX_SLOTS;
 	bool posted = false, completed = false;
 
-	if (wifi->command_failed || !(wifi->data_rings_open & BIT(5)) ||
-	    readl(wifi->a.bar + 8) != 2)
+	lockdep_assert_held(&wifi->data_tx_lock);
+	if (READ_ONCE(wifi->command_failed) || !data_ready(wifi, 5))
 		return;
 	head = index_read(wifi, 0, 192);
 	tail = index_read(wifi, 2, 192);
@@ -733,9 +767,7 @@ static void drain_data_tx(struct centauri_t6050_wifi *wifi)
 	if (completed)
 		index_write(wifi, 2, 192, tail);
 	budget = DATA_TX_SLOTS - 1;
-	while (wifi->connected && !READ_ONCE(wifi->stopping) &&
-	       !READ_ONCE(wifi->tx_paused) &&
-	       netif_running(wifi->netdev) && budget--) {
+	while (data_tx_open(wifi) && budget--) {
 		u16 next = (post + 1) % DATA_TX_SLOTS;
 		u32 buffer = DATA_TX_BUFFER + post * BUFFER_SIZE;
 		u8 *descriptor = wifi->a.window + 0x540000 + post * 32;
@@ -749,7 +781,8 @@ static void drain_data_tx(struct centauri_t6050_wifi *wifi)
 		 * Keep at most DATA_TX_INFLIGHT_MAX frames with the firmware. A
 		 * completion that never comes would hold its frame's place for
 		 * good, so the cap gives way once no completion has arrived for
-		 * half a second (beacon reports keep this path running).
+		 * half a second (beacon reports keep the link worker, and with
+		 * it this path, running).
 		 */
 		if (inflight >= DATA_TX_INFLIGHT_MAX &&
 		    !skb_queue_empty(&wifi->data_tx_queue)) {
@@ -796,11 +829,101 @@ static void drain_data_tx(struct centauri_t6050_wifi *wifi)
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1030);
 	}
-	if (wifi->connected && !READ_ONCE(wifi->stopping) &&
-	    !READ_ONCE(wifi->tx_paused) &&
-	    netif_running(wifi->netdev) &&
+	/* Under data_tx_lock, so net_transmit() cannot stop it after this. */
+	if (data_tx_open(wifi) &&
 	    skb_queue_len(&wifi->data_tx_queue) < DATA_TX_QUEUE_LIMIT)
 		netif_wake_queue(wifi->netdev);
+}
+
+static int rx_poll(struct napi_struct *napi, int budget)
+{
+	struct centauri_t6050_wifi *wifi =
+		container_of(napi, struct centauri_t6050_wifi, rx_napi);
+	struct sk_buff_head frames;
+	struct sk_buff *skb;
+	int done;
+
+	/* NAPI runs with bottom halves off: the plain lock calls suffice. */
+	spin_lock(&wifi->data_tx_lock);
+	data_tx_run(wifi);
+	spin_unlock(&wifi->data_tx_lock);
+
+	__skb_queue_head_init(&frames);
+	spin_lock(&wifi->data_rx_lock);
+	done = data_rx_collect(wifi, napi, budget, &frames);
+	spin_unlock(&wifi->data_rx_lock);
+	/*
+	 * Outside the lock: a frame's delivery may transmit (a TCP ACK), which
+	 * takes data_tx_lock.
+	 */
+	while ((skb = __skb_dequeue(&frames)))
+		napi_gro_receive(napi, skb);
+	if (done < budget)
+		napi_complete_done(napi, done);
+	return done;
+}
+
+static void data_rx_schedule(struct centauri_t6050_wifi *wifi)
+{
+	local_bh_disable();
+	napi_schedule(&wifi->rx_napi);
+	local_bh_enable();
+}
+
+/*
+ * Service the data rings from process context, with or without wifi->lock:
+ * the link worker and the command waits. TX runs here as well as in the
+ * fast paths, so that the in-flight cap can give way while nothing is sent.
+ * While the interface is down (no rx_napi), received frames are dropped here
+ * and their buffers go back to the firmware.
+ */
+static void data_kick(struct centauri_t6050_wifi *wifi)
+{
+	struct sk_buff_head none;
+
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_run(wifi);
+	spin_unlock_bh(&wifi->data_tx_lock);
+
+	if (READ_ONCE(wifi->rx_napi_on)) {
+		if (data_rx_pending(wifi))
+			data_rx_schedule(wifi);
+		return;
+	}
+	__skb_queue_head_init(&none);
+	spin_lock_bh(&wifi->data_rx_lock);
+	data_rx_collect(wifi, NULL, DATA_RX_SLOTS - 1, &none);
+	spin_unlock_bh(&wifi->data_rx_lock);
+}
+
+/*
+ * Stop every data path from touching the rings: a path that checked
+ * data_ready() before the flag was set finishes under its lock first.
+ * Caller holds wifi->lock.
+ */
+static void data_quiesce(struct centauri_t6050_wifi *wifi)
+{
+	WRITE_ONCE(wifi->data_paused, true);
+	spin_lock_bh(&wifi->data_tx_lock);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	spin_lock_bh(&wifi->data_rx_lock);
+	spin_unlock_bh(&wifi->data_rx_lock);
+}
+
+/* Undo data_quiesce(). Caller holds wifi->lock. */
+static void data_unquiesce(struct centauri_t6050_wifi *wifi)
+{
+	WRITE_ONCE(wifi->data_paused, false);
+	if (READ_ONCE(wifi->rx_napi_on))
+		data_rx_schedule(wifi);
+}
+
+/* Drop the frames waiting for a TX slot. */
+static void data_tx_flush(struct centauri_t6050_wifi *wifi)
+{
+	spin_lock_bh(&wifi->data_tx_lock);
+	skb_queue_purge(&wifi->data_tx_queue);
+	spin_unlock_bh(&wifi->data_tx_lock);
 }
 
 /* The interface status reply: 8 fixed bytes, then TLVs. */
@@ -905,8 +1028,7 @@ refill:
 	completions(wifi);
 	if (posted)
 		writel(1, wifi->a.bar + 0x1004);
-	drain_data_rx(wifi);
-	drain_data_tx(wifi);
+	data_kick(wifi);
 }
 
 /* Caller holds wifi->lock. Unknown completion keeps DMA payloads owned. */
@@ -1688,7 +1810,7 @@ static void cancel_connect_locked(struct centauri_t6050_wifi *wifi)
 	if (!wifi->connecting)
 		return;
 	wifi->connecting = false;
-	wifi->connected = false;
+	WRITE_ONCE(wifi->connected, false);
 	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
 	cfg80211_connect_timeout(wifi->netdev, wifi->bssid, wifi->request_ie,
 				 wifi->request_ie_size, GFP_KERNEL,
@@ -2357,7 +2479,7 @@ static void connect_worker(struct work_struct *work)
 	     ret == -ENOTCONN))
 		join_avoid_6ghz(wifi);
 	wifi->connecting = false;
-	wifi->connected = status == WLAN_STATUS_SUCCESS;
+	WRITE_ONCE(wifi->connected, status == WLAN_STATUS_SUCCESS);
 	wifi->station_signal_valid = false;
 	if (wifi->connected) {
 		if (wifi->connect_channel->band == NL80211_BAND_6GHZ)
@@ -2405,8 +2527,12 @@ irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 	struct centauri_t6050_wifi *wifi = smp_load_acquire(&c->wifi);
 
 	if (wifi && smp_load_acquire(&wifi->irq_ready) &&
-	    !READ_ONCE(wifi->stopping) && !READ_ONCE(wifi->transport_paused))
+	    !READ_ONCE(wifi->stopping) && !READ_ONCE(wifi->transport_paused)) {
+		/* The vector does not say which ring moved: wake both sides. */
+		if (READ_ONCE(wifi->rx_napi_on) && !READ_ONCE(wifi->data_paused))
+			napi_schedule(&wifi->rx_napi);
 		schedule_work(&wifi->link_work);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -2441,10 +2567,10 @@ static void link_worker(struct work_struct *work)
 	disconnected = wifi->command_failed || wifi->disconnect_event ||
 		       READ_ONCE(wifi->stopping) || stage != 2;
 	if (disconnected)
-		wifi->connected = false;
+		WRITE_ONCE(wifi->connected, false);
 	if (disconnected && was_connected) {
 		netif_stop_queue(wifi->netdev);
-		skb_queue_purge(&wifi->data_tx_queue);
+		data_tx_flush(wifi);
 		netif_carrier_off(wifi->netdev);
 		cfg80211_disconnected(wifi->netdev, WLAN_REASON_UNSPECIFIED,
 				      NULL, 0, false, GFP_KERNEL);
@@ -2488,12 +2614,14 @@ static int wait_disconnect(struct centauri_t6050_wifi *wifi)
 
 static bool data_tx_in_flight(struct centauri_t6050_wifi *wifi)
 {
+	bool busy = false;
 	unsigned int i;
 
-	for (i = 0; i < DATA_TX_SLOTS; i++)
-		if (wifi->data_tx_busy[i])
-			return true;
-	return false;
+	spin_lock_bh(&wifi->data_tx_lock);
+	for (i = 0; i < DATA_TX_SLOTS && !busy; i++)
+		busy = wifi->data_tx_busy[i];
+	spin_unlock_bh(&wifi->data_tx_lock);
+	return busy;
 }
 
 static void drain_tx_in_flight(struct centauri_t6050_wifi *wifi)
@@ -2555,9 +2683,9 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 		wifi->pm_disconnect = receipt;
 
 	connected = wifi->connected;
-	wifi->connected = false;
+	WRITE_ONCE(wifi->connected, false);
 	netif_stop_queue(netdev);
-	skb_queue_purge(&wifi->data_tx_queue);
+	data_tx_flush(wifi);
 	if (!READ_ONCE(wifi->stopping))
 		drain_tx_in_flight(wifi);
 	netif_carrier_off(netdev);
@@ -2652,6 +2780,7 @@ void centauri_t6050_wifi_mark_failed(struct centauri_t6050 *c)
 	mutex_lock(&wifi->lock);
 	WRITE_ONCE(wifi->stopping, true);
 	wifi->command_failed = true;
+	data_quiesce(wifi);
 	mutex_unlock(&wifi->lock);
 }
 
@@ -2805,6 +2934,7 @@ static int alpha_resume_locked(struct centauri_t6050_wifi *wifi)
 	}
 	WRITE_ONCE(wifi->transport_paused, false);
 	WRITE_ONCE(wifi->tx_paused, false);
+	data_unquiesce(wifi);
 	wifi->station_signal_valid = false;
 	if (wifi->connected && !READ_ONCE(wifi->stopping)) {
 		if (!wifi->disconnect_event && netif_running(wifi->netdev) &&
@@ -2852,6 +2982,8 @@ int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 			 ret);
 		goto out_unpause;
 	}
+	/* From here on only this thread talks to the firmware. */
+	data_quiesce(wifi);
 	ret = alpha_host_power(wifi, true);
 	if (ret)
 		goto out_unpause;
@@ -2885,6 +3017,7 @@ int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 
 out_unpause:
 	WRITE_ONCE(wifi->tx_paused, false);
+	data_unquiesce(wifi);
 	if (wifi->connected && !wifi->disconnect_event &&
 	    netif_running(wifi->netdev) &&
 	    (wifi->data_rings_open & BIT(5)))
@@ -3873,14 +4006,19 @@ static int net_open(struct net_device *netdev)
 
 	netif_carrier_off(netdev);
 	netif_stop_queue(netdev);
-	skb_queue_purge(&wifi->rx_gro_queue);
 	napi_enable(&wifi->rx_napi);
+	WRITE_ONCE(wifi->rx_napi_on, true);
 	mutex_lock(&wifi->lock);
 	ret = wifi->configured ? data_start(wifi) : -ENETDOWN;
 	mutex_unlock(&wifi->lock);
-	if (ret)
+	if (ret) {
+		WRITE_ONCE(wifi->rx_napi_on, false);
 		napi_disable(&wifi->rx_napi);
-	return ret;
+		return ret;
+	}
+	/* Frames that arrived while the interface was down. */
+	data_rx_schedule(wifi);
+	return 0;
 }
 
 static int net_stop(struct net_device *netdev)
@@ -3890,9 +4028,10 @@ static int net_stop(struct net_device *netdev)
 
 	cancel_scan(wifi);
 	netif_stop_queue(netdev);
-	skb_queue_purge(&wifi->data_tx_queue);
+	data_tx_flush(wifi);
+	/* The link worker drops what arrives from now on. */
+	WRITE_ONCE(wifi->rx_napi_on, false);
 	napi_disable(&wifi->rx_napi);
-	skb_queue_purge(&wifi->rx_gro_queue);
 	return 0;
 }
 
@@ -3911,15 +4050,30 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 		netif_stop_queue(netdev);
 		return NETDEV_TX_BUSY;
 	}
+	/* The stack calls this with bottom halves off. */
+	spin_lock(&wifi->data_tx_lock);
+	if (!READ_ONCE(wifi->connected)) {
+		spin_unlock(&wifi->data_tx_lock);
+		netdev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
 	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
 		netif_stop_queue(netdev);
+		spin_unlock(&wifi->data_tx_lock);
 		return NETDEV_TX_BUSY;
 	}
 	sk_pacing_shift_update(skb->sk, DATA_TX_PACING_SHIFT);
+	/*
+	 * Behind the frames already waiting, then post what fits: the frame
+	 * stays queued only while the ring or the in-flight cap is full, and
+	 * the completions that free a place post it.
+	 */
 	skb_queue_tail(&wifi->data_tx_queue, skb);
+	data_tx_run(wifi);
 	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT)
 		netif_stop_queue(netdev);
-	schedule_work(&wifi->link_work);
+	spin_unlock(&wifi->data_tx_lock);
 	return NETDEV_TX_OK;
 }
 
@@ -3996,6 +4150,7 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 	u8 message[0x34 + 10] = { 0 };
 	unsigned int vector, offset, size, bit, doorbell, irq;
 	bool transfer = false;
+	spinlock_t *lock;
 	int ret;
 
 	lockdep_assert_held(&wifi->lock);
@@ -4074,7 +4229,6 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 		wifi->data_failed = true;
 		goto out;
 	}
-	wifi->data_rings_open |= BIT(bit);
 	if (transfer && id == 12) {
 		unsigned int slot;
 
@@ -4093,6 +4247,14 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1050);
 	}
+	/*
+	 * Publish the ring to the data paths only now, under their lock, so
+	 * that they never see it before it is set up.
+	 */
+	lock = bit == 2 || bit == 4 ? &wifi->data_rx_lock : &wifi->data_tx_lock;
+	spin_lock_bh(lock);
+	WRITE_ONCE(wifi->data_rings_open, wifi->data_rings_open | BIT(bit));
+	spin_unlock_bh(lock);
 out:
 	return ret;
 }
@@ -4133,20 +4295,30 @@ static int query_link_status(struct centauri_t6050_wifi *wifi)
 static int data_stats_show(struct seq_file *m, void *unused)
 {
 	struct centauri_t6050_wifi *wifi = m->private;
+	u32 rx[3], tx[9];
 
-	mutex_lock(&wifi->lock);
+	spin_lock_bh(&wifi->data_rx_lock);
+	rx[0] = wifi->data_rx_received;
+	rx[1] = wifi->data_rx_reposted;
+	rx[2] = wifi->data_rx_bad;
+	spin_unlock_bh(&wifi->data_rx_lock);
+	spin_lock_bh(&wifi->data_tx_lock);
+	tx[0] = wifi->data_tx_submitted;
+	tx[1] = wifi->data_tx_completed;
+	tx[2] = wifi->data_tx_submitted - wifi->data_tx_completed;
+	tx[3] = wifi->data_tx_failed;
+	tx[4] = wifi->data_tx_bad;
+	tx[5] = wifi->data_tx_coalesced;
+	tx[6] = skb_queue_len(&wifi->data_tx_queue);
+	tx[7] = wifi->data_tx_capped;
+	tx[8] = wifi->data_tx_cap_bypassed;
+	spin_unlock_bh(&wifi->data_tx_lock);
 	seq_printf(m,
 		   "rx received %u reposted %u bad %u\n"
 		   "tx submitted %u completed %u in_flight %u failed %u bad %u coalesced %u\n"
 		   "tx queued %u capped %u cap_bypassed %u\n",
-		   wifi->data_rx_received, wifi->data_rx_reposted,
-		   wifi->data_rx_bad, wifi->data_tx_submitted,
-		   wifi->data_tx_completed,
-		   wifi->data_tx_submitted - wifi->data_tx_completed,
-		   wifi->data_tx_failed, wifi->data_tx_bad,
-		   wifi->data_tx_coalesced, skb_queue_len(&wifi->data_tx_queue),
-		   wifi->data_tx_capped, wifi->data_tx_cap_bypassed);
-	mutex_unlock(&wifi->lock);
+		   rx[0], rx[1], rx[2], tx[0], tx[1], tx[2], tx[3], tx[4],
+		   tx[5], tx[6], tx[7], tx[8]);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(data_stats);
@@ -4162,8 +4334,9 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 		return -ENOMEM;
 	wifi->control = c;
 	mutex_init(&wifi->lock);
+	spin_lock_init(&wifi->data_rx_lock);
+	spin_lock_init(&wifi->data_tx_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
-	skb_queue_head_init(&wifi->rx_gro_queue);
 	INIT_WORK(&wifi->scan_work, scan_worker);
 	INIT_WORK(&wifi->connect_work, connect_worker);
 	INIT_WORK(&wifi->link_work, link_worker);
@@ -4302,11 +4475,12 @@ void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 	cancel_work_sync(&wifi->link_work);
 	mutex_lock(&wifi->lock);
 	cancel_connect_locked(wifi);
+	/* stopping already closes data_ready(); wait out a path past it. */
+	data_quiesce(wifi);
 	mutex_unlock(&wifi->lock);
-	skb_queue_purge(&wifi->data_tx_queue);
+	data_tx_flush(wifi);
 	if (wifi->netdev && wifi->netdev->reg_state == NETREG_REGISTERED)
 		unregister_netdev(wifi->netdev);
-	skb_queue_purge(&wifi->rx_gro_queue);
 	if (wifi->registered)
 		wiphy_unregister(wifi->wiphy);
 	if (wifi->wiphy)
