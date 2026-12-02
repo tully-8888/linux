@@ -35,6 +35,7 @@ PRELUDE = r'''
 #define AVD_MAX_REFS 16
 #define VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF 1
 #define V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF 1
+#define V4L2_PIX_FMT_H264_SLICE 0x34363253
 #define AVD_FRAME_TIMEOUT 2000
 #define AVD_RECOVER_GAP_MS 20
 #define msecs_to_jiffies(x) (x)
@@ -87,7 +88,7 @@ struct avd_coded_fmt_ops {
  int (*run)(struct avd_ctx *);
  void (*done)(struct avd_ctx *,struct vb2_v4l2_buffer *,struct vb2_v4l2_buffer *,enum vb2_buffer_state);
 };
-struct format { const struct avd_codec_frame_ops *frame_ops; const struct avd_coded_fmt_ops *ops; };
+struct format { const struct avd_codec_frame_ops *frame_ops; const struct avd_coded_fmt_ops *ops; u32 fourcc; };
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;

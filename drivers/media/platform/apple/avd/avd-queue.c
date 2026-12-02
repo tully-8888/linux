@@ -323,9 +323,25 @@ int avd_queue_ready(void *priv)
 {
 	struct avd_ctx *ctx = priv;
 	struct avd_dev *avd = ctx->dev;
+	struct vb2_v4l2_buffer *src;
 	unsigned long flags;
 	unsigned int i;
-	bool ready;
+	bool ready, held;
+
+	/*
+	 * An H.264 or frame_ops HOLD slice completes its OUTPUT buffer and
+	 * request on the CPU in submit_work; a final slice completes them only
+	 * when it retires. Start such a HOLD slice only once every older frame
+	 * of this context has retired, so OUTPUT buffers complete in the order
+	 * they were queued. Retirement reschedules every context, which
+	 * restarts this one. HEVC sends HOLD slices to the decoder and retires
+	 * them in order, so it needs no gate.
+	 */
+	src = ctx->fh.m2m_ctx ? v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx) : NULL;
+	held = src && (src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) &&
+	       ctx->coded_fmt_desc &&
+	       (ctx->coded_fmt_desc->frame_ops ||
+		ctx->coded_fmt_desc->fourcc == V4L2_PIX_FMT_H264_SLICE);
 
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	/*
@@ -340,16 +356,18 @@ int avd_queue_ready(void *priv)
 	 * time and starved the others (multi-stream decodes timing out).
 	 */
 	ready = !READ_ONCE(ctx->draining) && !READ_ONCE(avd->stopping);
-	if (ready && ctx->next_dep == AVD_DEP_PREV_DONE) {
+	if (ready && (held || ctx->next_dep == AVD_DEP_PREV_DONE)) {
 		/* Legacy codecs may hold several pictures in separate banks. */
 		unsigned int limit = ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops ?
-				     max(ctx->max_frames, 1U) : 1, held = 0;
+				     max(ctx->max_frames, 1U) : 1, busy = 0;
 
+		if (held)
+			limit = 1;
 		for (i = 0; i < AVD_MAX_FRAMES; i++)
 			if (avd->frames[i].state != AVD_FRAME_FREE &&
 			    avd->frames[i].ctx == ctx)
-				held++;
-		ready = held < limit;
+				busy++;
+		ready = busy < limit;
 	}
 	if (ready && ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops &&
 	    ctx->coded_fmt_desc->ops->ready)
