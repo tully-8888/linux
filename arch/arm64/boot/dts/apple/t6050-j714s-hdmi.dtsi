@@ -93,3 +93,61 @@
 	/delete-property/ phy-names;
 	/delete-property/ resets;
 };
+
+/*
+ * HDMI audio. dcpext3 drives the HDMI port on its own here, so it gets its own
+ * dp-audio, as dcpext0..2 have theirs (t6050-j714s-dpaudio.dtsi): dp-audio4 takes
+ * its samples from dispext3's ADMAC, behind dart-dispext3-isoc, in DISPEXT3_ADMA.
+ * The boot loader copies the ADMAC control block's ADT tunables by the alias.
+ */
+/ {
+	aliases {
+		admac-dispext3-control = &admac_dispext3_ced_ssw;
+	};
+
+	dpaudio4: audio-controller-4 {
+		compatible = "apple,t6050-dpaudio", "apple,dpaudio";
+		dmas = <&admac_dispext3 0>;
+		dma-names = "tx";
+		power-domains = <&ps_dispext3_adma>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio4_dcpext3: endpoint {
+					remote-endpoint = <&dcpext3_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext3 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext3_audio: endpoint {
+				remote-endpoint = <&dpaudio4_dcpext3>;
+			};
+		};
+	};
+};
+
+&ps_dispext3_adma {
+	status = "okay";
+};
+
+&dispext3_isoc_dart {
+	status = "okay";
+};
+
+&admac_dispext3 {
+	status = "okay";
+};

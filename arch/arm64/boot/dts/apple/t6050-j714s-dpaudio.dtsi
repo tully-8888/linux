@@ -4,10 +4,11 @@
  * its samples from that engine's own ADMAC (admac-dispextN, behind dart-dispextN-isoc), all in
  * the engine's DISPEXTN_ADMA. dp-audio1 belongs to dcpext0, dp-audio2 to dcpext1 and dp-audio3
  * to dcpext2: the three engines that drive a display on their own (the DP alt mode routes and
- * the DP tunnels). dcpext3's dp-audio4 is not described: on the J714s dcpext3 only joins
- * another engine for a mode that needs two pipelines, and that display's audio is the primary
- * engine's. The DCP side starts unless appledrm.hdmi_audio=0. The boot loader finds each
- * ADMAC's control block by its alias and copies the block's ADT tunables into it.
+ * the DP tunnels). dcpext3's dp-audio4 comes with the HDMI port (t6050-j714s-hdmi.dtsi), which
+ * dcpext3 drives on its own; without it dcpext3 only joins another engine for a mode that needs
+ * two pipelines, and that display's audio is the primary engine's. The DCP side starts unless
+ * appledrm.hdmi_audio=0. The boot loader finds each ADMAC's control block by its alias and
+ * copies the block's ADT tunables into it.
  */
 
 / {
