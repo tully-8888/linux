@@ -16,6 +16,7 @@ static struct apple_nvme *apple_nvme_test_anv(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, anv);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	anv->hw = hw;
+	anv->io_depth = hw->max_queue_depth;
 	anv->mmio_nvmmu = (__force void __iomem *)regs;
 	anv->adminq.is_adminq = true;
 	spin_lock_init(&anv->lock);
@@ -168,7 +169,7 @@ apple_nvme_test_ctx(struct kunit *test, const struct apple_nvme_hw *hw)
 	ioq = &anv->ioq;
 	ioq->cqes = kunit_kcalloc(test, apple_nvme_queue_depth(ioq),
 				  sizeof(*ioq->cqes), GFP_KERNEL);
-	ioq->tcbs = kunit_kcalloc(test, hw->max_queue_depth,
+	ioq->tcbs = kunit_kcalloc(test, anv->io_depth,
 				  sizeof(*ioq->tcbs), GFP_KERNEL);
 	ioq->cq_db = (__force u32 __iomem *)kunit_kzalloc(test, sizeof(u32),
 							   GFP_KERNEL);

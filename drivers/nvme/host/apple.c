@@ -111,6 +111,15 @@
 #define APPLE_NVME_IOSQES	7
 
 /*
+ * Post-M4 I/O queue entries that may be set at boot. The ADT's
+ * nvme-queue-entries is 253 on T6050, and a tag must fit the TCB's 8-bit
+ * command_id. The I/O tag set needs the admin queue's reserved tags and one
+ * more.
+ */
+#define APPLE_NVME_IOQ_MIN_DEPTH (APPLE_NVME_AQ_DEPTH + 2)
+#define APPLE_NVME_IOQ_MAX_DEPTH 253
+
+/*
  * These can be higher, but we need to ensure that any command doesn't
  * require an sg allocation that needs more than a page of data.
  */
@@ -159,7 +168,8 @@ struct apple_nvmmu_tcb {
 
 /*
  * The Apple NVMe controller only supports a single admin and a single IO queue
- * which are both limited to 64 entries and share a single interrupt.
+ * which share a single interrupt. Before M4 both are limited to 64 entries;
+ * post-M4 the I/O queue depth is set by io_queue_depth (struct apple_nvme).
  *
  * The completion queue works as usual. The submission "queue" instead is
  * an array indexed by the command tag on this hardware. Commands must also be
@@ -334,6 +344,12 @@ struct apple_nvme {
 
 	struct apple_nvme_queue adminq;
 	struct apple_nvme_queue ioq;
+	/*
+	 * I/O queue entries, also the NVMMU TCB count of both queues. Decided
+	 * in apple_nvme_alloc() before the queue memory, and kept for every
+	 * reset and M5 rebuild that reuses it.
+	 */
+	u32 io_depth;
 
 	struct blk_mq_tag_set admin_tagset;
 	struct blk_mq_tag_set tagset;
@@ -415,6 +431,11 @@ static bool sleep_untested;
 module_param(sleep_untested, bool, 0444);
 MODULE_PARM_DESC(sleep_untested,
 		 "Stop ANS for a deep sleep where that path is untested (default 0)");
+
+static unsigned int io_queue_depth;
+module_param(io_queue_depth, uint, 0444);
+MODULE_PARM_DESC(io_queue_depth,
+		 "I/O queue entries on post-M4 ANS, 4 to 253 (default 0: the SoC's value)");
 
 static_assert(sizeof(struct nvme_command) == 64);
 static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
@@ -549,7 +570,7 @@ static unsigned int apple_nvme_queue_depth(struct apple_nvme_queue *q)
 	if (q->is_adminq)
 		return APPLE_NVME_AQ_DEPTH;
 
-	return anv->hw->max_queue_depth;
+	return anv->io_depth;
 }
 
 static void apple_nvme_set_reset_ready(struct apple_nvme *anv, bool ready)
@@ -1453,7 +1474,7 @@ static int apple_nvme_create_cq(struct apple_nvme *anv)
 	c.create_cq.opcode = nvme_admin_create_cq;
 	c.create_cq.prp1 = cpu_to_le64(anv->ioq.cq_dma_addr);
 	c.create_cq.cqid = cpu_to_le16(1);
-	c.create_cq.qsize = cpu_to_le16(anv->hw->max_queue_depth - 1);
+	c.create_cq.qsize = cpu_to_le16(anv->io_depth - 1);
 	c.create_cq.cq_flags = cpu_to_le16(NVME_QUEUE_PHYS_CONTIG | NVME_CQ_IRQ_ENABLED);
 	c.create_cq.irq_vector = cpu_to_le16(0);
 
@@ -1481,7 +1502,7 @@ static int apple_nvme_create_sq(struct apple_nvme *anv)
 	c.create_sq.opcode = nvme_admin_create_sq;
 	c.create_sq.prp1 = cpu_to_le64(anv->ioq.sq_dma_addr);
 	c.create_sq.sqid = cpu_to_le16(1);
-	c.create_sq.qsize = cpu_to_le16(anv->hw->max_queue_depth - 1);
+	c.create_sq.qsize = cpu_to_le16(anv->io_depth - 1);
 	c.create_sq.sq_flags = cpu_to_le16(NVME_QUEUE_PHYS_CONTIG);
 	c.create_sq.cqid = cpu_to_le16(1);
 
@@ -2161,7 +2182,7 @@ static void apple_nvme_init_queue(struct apple_nvme_queue *q)
 	q->cq_head = 0;
 	q->cq_phase = 1;
 	if (anv->hw->has_lsq_nvmmu)
-		memset(q->tcbs, 0, anv->hw->max_queue_depth
+		memset(q->tcbs, 0, anv->io_depth
 			* sizeof(struct apple_nvmmu_tcb));
 	memset(q->cqes, 0, depth * sizeof(struct nvme_completion));
 	apple_nvme_enable_queue(q);
@@ -2504,6 +2525,22 @@ rtkit_ready:
 
 	dma_set_max_seg_size(anv->dev, 0xffffffff);
 
+	/*
+	 * A depth set at boot is sized before a cold-started firmware runs, so
+	 * CAP.MQES may not have been read then. Refuse a depth it does not
+	 * cover, also one that equals the table value.
+	 */
+	if (io_queue_depth && anv->hw->needs_ioq_registers) {
+		u32 mqes = NVME_CAP_MQES(readq(anv->mmio_nvme + NVME_REG_CAP)) + 1;
+
+		if (anv->io_depth > mqes) {
+			dev_err(anv->dev, "I/O queue depth %u exceeds CAP.MQES+1 %u\n",
+				anv->io_depth, mqes);
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+
 	if (anv->hw->has_lsq_nvmmu) {
 		/*
 		 * Enable NVMMU and linear submission queues which is required
@@ -2534,7 +2571,7 @@ rtkit_ready:
 		 * 64-entry queue makes ANS treat it as 65 entries and reject CQ head
 		 * 63 once the host wraps through the queue.
 		 */
-		ioqa_depth = anv->hw->max_queue_depth;
+		ioqa_depth = anv->io_depth;
 		if (anv->hw->needs_ioq_registers)
 			ioqa_depth--;
 		ioqa = ioqa_depth | (ioqa_depth << 16);
@@ -2549,8 +2586,22 @@ rtkit_ready:
 		}
 
 		/* Setup the NVMMU for the maximum admin and IO queue depth */
-		writel(anv->hw->max_queue_depth - 1,
-			anv->mmio_nvmmu + APPLE_NVMMU_NUM_TCBS);
+		writel(anv->io_depth - 1,
+		       anv->mmio_nvmmu + APPLE_NVMMU_NUM_TCBS);
+		/*
+		 * A depth set at boot is untraced: make sure the NVMMU kept
+		 * the whole TCB count, or a high tag would miss its TCB.
+		 */
+		if (io_queue_depth && anv->hw->needs_ioq_registers) {
+			u32 tcbs = readl(anv->mmio_nvmmu + APPLE_NVMMU_NUM_TCBS);
+
+			if (tcbs != anv->io_depth - 1) {
+				dev_err(anv->dev, "NVMMU TCB count reads %u, wrote %u\n",
+					tcbs, anv->io_depth - 1);
+				ret = -EIO;
+				goto out;
+			}
+		}
 	}
 
 	/* Setup the admin queue */
@@ -2570,8 +2621,7 @@ rtkit_ready:
 				  anv->mmio_nvmmu + APPLE_NVMMU_IOSQ_TCB_BASE);
 	}
 
-	anv->ctrl.sqsize =
-		anv->hw->max_queue_depth - 1; /* 0's based queue depth */
+	anv->ctrl.sqsize = anv->io_depth - 1; /* 0's based queue depth */
 	anv->ctrl.cap = readq(anv->mmio_nvme + NVME_REG_CAP);
 
 	dev_dbg(anv->dev, "Enabling controller now");
@@ -2891,7 +2941,7 @@ static int apple_nvme_alloc_tagsets(struct apple_nvme *anv)
 	 * must be marked as reserved in the IO queue.
 	 */
 	anv->tagset.reserved_tags = APPLE_NVME_AQ_DEPTH;
-	anv->tagset.queue_depth = anv->hw->max_queue_depth - 1;
+	anv->tagset.queue_depth = anv->io_depth - 1;
 	anv->tagset.timeout = NVME_IO_TIMEOUT;
 	anv->tagset.numa_node = NUMA_NO_NODE;
 	anv->tagset.cmd_size = sizeof(struct apple_nvme_iod);
@@ -2935,7 +2985,7 @@ static void apple_nvme_free_queue(void *data)
 		return;
 	if (q->tcbs)
 		dma_free_coherent(anv->dev,
-				  anv->hw->max_queue_depth * sizeof(struct apple_nvmmu_tcb),
+				  anv->io_depth * sizeof(struct apple_nvmmu_tcb),
 				  q->tcbs, q->tcb_dma_addr);
 	if (q->sqes)
 		dma_free_coherent(anv->dev, sq_size, q->sqes, q->sq_dma_addr);
@@ -2976,7 +3026,7 @@ static int apple_nvme_queue_alloc(struct apple_nvme *anv,
 		 * has a single depth configuration shared between both queues.
 		 */
 		q->tcbs = dma_alloc_coherent(anv->dev,
-					     anv->hw->max_queue_depth *
+					     anv->io_depth *
 					     sizeof(struct apple_nvmmu_tcb),
 					     &q->tcb_dma_addr, GFP_KERNEL);
 		if (!q->tcbs)
@@ -3093,6 +3143,34 @@ static void apple_nvme_flush_work(struct work_struct *work)
 	} else {
 		anv->last_flush = jiffies;
 	}
+}
+
+/*
+ * The I/O queue depth, decided once before the queue memory is allocated.
+ * CAP.MQES is read here only from a firmware that is already running; on a
+ * cold start the reset work checks it before the depth is programmed.
+ */
+static u32 apple_nvme_io_depth(struct apple_nvme *anv)
+{
+	u32 table = anv->hw->max_queue_depth;
+	u32 depth, mqes;
+
+	if (!io_queue_depth)
+		return table;
+	if (!anv->hw->needs_ioq_registers) {
+		dev_warn(anv->dev, "io_queue_depth ignored on pre-M4 ANS\n");
+		return table;
+	}
+	depth = clamp(io_queue_depth, APPLE_NVME_IOQ_MIN_DEPTH,
+		      APPLE_NVME_IOQ_MAX_DEPTH);
+	if (apple_nvme_can_adopt_rtkit(anv)) {
+		mqes = NVME_CAP_MQES(readq(anv->mmio_nvme + NVME_REG_CAP)) + 1;
+		if (mqes >= APPLE_NVME_IOQ_MIN_DEPTH)
+			depth = min(depth, mqes);
+	}
+	dev_info(anv->dev, "I/O queue depth %u (io_queue_depth=%u, table %u)\n",
+		 depth, io_queue_depth, table);
+	return depth;
 }
 
 static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
@@ -3237,6 +3315,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	INIT_WORK(&anv->recovery_work, apple_nvme_recovery_work);
 	spin_lock_init(&anv->lock);
 
+	anv->io_depth = apple_nvme_io_depth(anv);
 	ret = apple_nvme_queue_alloc(anv, &anv->adminq);
 	if (ret)
 		goto out_detach_genpd;

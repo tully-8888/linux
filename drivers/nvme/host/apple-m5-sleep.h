@@ -274,7 +274,7 @@ static int apple_nvme_m5_resources(struct apple_nvme *anv)
 	unsigned int i;
 
 	if (!anv->hw->has_separate_nvmmu || !anv->lsq_in_nvmmu ||
-	    !anv->hw->needs_ioq_registers || anv->hw->max_queue_depth != 64 ||
+	    !anv->hw->needs_ioq_registers || anv->io_depth != 64 ||
 	    anv->hw->cold_reset || !anv->sart ||
 	    !(anv->hw->quirks & NVME_QUIRK_BROKEN_FUA))
 		return -EINVAL;
