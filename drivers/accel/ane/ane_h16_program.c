@@ -1774,14 +1774,68 @@ static void h16_trace_report(struct h16_execute_trace *trace, const u8 *report,
 	}
 }
 
+/*
+ * Local diagnostic: keep the last ANE_H16_REPORT_RECORDS T2H reports as the
+ * firmware wrote them, with their arrival time and decoded key, for
+ * <debugfs>/ane-h1x/<dev>/reports. Raw data only, nothing is interpreted.
+ */
+static bool report_record;
+module_param(report_record, bool, 0644);
+MODULE_PARM_DESC(report_record,
+		 "Local diagnostic: record the last 256 raw T2H reports for debugfs (default off)");
+
+struct ane_h16_report_record {
+	u64 ns;
+	u64 uuid;
+	u32 state;
+	u32 size;
+	bool decoded;
+	u8 bytes[ANE_H16_REPORT_RECORD_BYTES];
+};
+
+/* Oldest first from head - count; head is the next slot written. */
+struct ane_h16_report_ring {
+	unsigned int head;
+	unsigned int count;
+	struct ane_h16_report_record r[ANE_H16_REPORT_RECORDS];
+};
+
+/* Under s->lock, like the pending table h16_report() dispatches to. */
+static void h16_report_record(struct ane_h16_session *s, const u8 *report, size_t size,
+			      const struct ane_h16_event *event, u64 now)
+{
+	struct ane_h16_report_record *r;
+	struct ane_h16_report_ring *ring;
+
+	/* Pairs with the release in ane_h16_session_reports_init(). */
+	ring = smp_load_acquire(&s->reports);
+	if (!ring)
+		return;
+	if (s->lock)
+		lockdep_assert_held(s->lock);
+	r = &ring->r[ring->head];
+	ring->head = (ring->head + 1) % ANE_H16_REPORT_RECORDS;
+	if (ring->count < ANE_H16_REPORT_RECORDS)
+		ring->count++;
+	r->ns = now;
+	r->size = size;
+	r->decoded = event;
+	r->uuid = event ? event->key.uuid : 0;
+	r->state = event ? event->state : 0;
+	memcpy(r->bytes, report, min_t(size_t, size, ANE_H16_REPORT_RECORD_BYTES));
+}
+
 /* Dispatch by key, including timing, even when another caller polls the ring. */
 static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
 {
 	struct ane_h16_event event;
 	unsigned int i;
 	u64 now = h16_now(s);
+	int bad = ane_h16_event_decode(report, size, ANE_FW_IO_T2H, &event);
 
-	if (!ane_h16_event_decode(report, size, ANE_FW_IO_T2H, &event)) {
+	if (READ_ONCE(report_record))
+		h16_report_record(s, report, size, bad ? NULL : &event, now);
+	if (!bad) {
 		for (i = 0; i < ANE_H16_PENDING_MAX; i++) {
 			struct ane_h16_pending *p = s->pending.slots[i];
 			struct h16_request *r;
@@ -2361,6 +2415,88 @@ int ane_h16_session_stats_show(struct seq_file *m, struct ane_h16_session *s)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_stats_show);
+
+/*
+ * The report ring of a session no request has reached yet, or one already
+ * published: h16_report() reads the pointer with acquire, so the zeroed ring
+ * is visible before it, and the backend takes no lock here.
+ */
+int ane_h16_session_reports_init(struct ane_h16_session *s)
+{
+	struct ane_h16_report_ring *ring;
+
+	if (READ_ONCE(s->reports))
+		return 0;
+	ring = kvzalloc_obj(*ring);
+	if (!ring)
+		return -ENOMEM;
+	/* The zeroed ring before the pointer, for the acquire in h16_report_record(). */
+	smp_store_release(&s->reports, ring);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_reports_init);
+
+/*
+ * One line per recorded report, oldest first: arrival ns, uuid, state, size
+ * and the first bytes in hex; uuid and state are "-" for a report that did
+ * not decode. A copy taken under s->lock is printed, so the ring keeps going.
+ */
+int ane_h16_session_reports_show(struct seq_file *m, struct ane_h16_session *s)
+{
+	struct ane_h16_report_ring *c;
+	unsigned int i, first;
+
+	if (!s->lock)
+		return -ENODEV;
+	c = kvmalloc_obj(*c);
+	if (!c)
+		return -ENOMEM;
+	scoped_guard(mutex, s->lock) {
+		/* Pairs with the release in ane_h16_session_reports_init(). */
+		const struct ane_h16_report_ring *ring = smp_load_acquire(&s->reports);
+
+		if (ring) {
+			*c = *ring;
+		} else {
+			c->head = 0;
+			c->count = 0;
+		}
+	}
+	first = (c->head + ANE_H16_REPORT_RECORDS - c->count) % ANE_H16_REPORT_RECORDS;
+	for (i = 0; i < c->count; i++) {
+		const struct ane_h16_report_record *r =
+			&c->r[(first + i) % ANE_H16_REPORT_RECORDS];
+		unsigned int len = min_t(u32, r->size, ANE_H16_REPORT_RECORD_BYTES), off;
+
+		if (r->decoded)
+			seq_printf(m, "%llu %#llx %u %u ", r->ns, r->uuid, r->state, r->size);
+		else
+			seq_printf(m, "%llu - - %u ", r->ns, r->size);
+		/* %*ph prints at most 64 bytes. */
+		for (off = 0; off < len; off += 64)
+			seq_printf(m, "%*phN", min(len - off, 64U), r->bytes + off);
+		seq_putc(m, '\n');
+	}
+	kvfree(c);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_reports_show);
+
+void ane_h16_session_reports_clear(struct ane_h16_session *s)
+{
+	struct ane_h16_report_ring *ring;
+
+	if (!s->lock)
+		return;
+	guard(mutex)(s->lock);
+	/* Pairs with the release in ane_h16_session_reports_init(). */
+	ring = smp_load_acquire(&s->reports);
+	if (ring) {
+		ring->head = 0;
+		ring->count = 0;
+	}
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_reports_clear);
 
 /*
  * TERMINATE then UNLOAD; once acknowledged, the program's memory goes back

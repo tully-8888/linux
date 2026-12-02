@@ -337,6 +337,8 @@ struct ane_h16_spare {
 	bool write;
 };
 
+struct ane_h16_report_ring;
+
 struct ane_h16_session {
 	struct ane_fw_transport *transport;
 	const struct ane_h16_session_ops *ops;
@@ -435,6 +437,11 @@ struct ane_h16_session {
 	 * reclaim-capable heap allocations.
 	 */
 	u8 report_buf[ANE_H16_REPORT_MAX];
+	/*
+	 * Local diagnostic: the last raw T2H reports (report_record), published
+	 * once by the backend, then written only by h16_report() under lock.
+	 */
+	struct ane_h16_report_ring *reports;
 	u8 exec_cmd_buf[ANE_H16_EXECUTE_BASE_SIZE +
 			ANE_H16_MAX_CUSTOM_BARS * ANE_H16_CUSTOM_BAR_STRIDE];
 };
@@ -494,6 +501,15 @@ void ane_h16_session_stats(struct ane_h16_session *s, struct ane_h16_exec_stats 
 
 struct seq_file;
 int ane_h16_session_stats_show(struct seq_file *m, struct ane_h16_session *s);
+
+/* Local diagnostic: the last raw T2H reports, for <debugfs>/ane-h1x/<dev>/reports. */
+#define ANE_H16_REPORT_RECORDS 256
+#define ANE_H16_REPORT_RECORD_BYTES 128
+/* One line: ns, uuid, state, size and 128 bytes in hex fit 320 characters. */
+#define ANE_H16_REPORTS_SHOW_SIZE (ANE_H16_REPORT_RECORDS * 320)
+int ane_h16_session_reports_init(struct ane_h16_session *s);
+int ane_h16_session_reports_show(struct seq_file *m, struct ane_h16_session *s);
+void ane_h16_session_reports_clear(struct ane_h16_session *s);
 
 #define ANE_H16_FWLOG_RECORD 0x80
 size_t ane_h16_fwlog_line(const u8 *record, char *line);

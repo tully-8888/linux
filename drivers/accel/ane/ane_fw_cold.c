@@ -128,6 +128,11 @@ struct ane_fw_backend {
 	 * client, until a request brings it up (ane_fw_session_wake()).
 	 */
 	bool parked;
+	/*
+	 * The accel node and debugfs are up (once per backend): the session is
+	 * live, so firmware_stage takes no more writes that would set it up again.
+	 */
+	bool registered;
 	/* Between PM_SUSPEND_PREPARE and PM_POST_SUSPEND. */
 	bool in_sleep;
 	/* The last cold boot after sleep: firmware ready, first replay, count. */
@@ -884,7 +889,8 @@ static int ane_fw_suspend_firmware(struct ane_fw_backend *b)
 static int ane_fw_boot(struct ane_fw_backend *b);
 static int ane_fw_startup(struct ane_fw_backend *b);
 static int ane_fw_first_bringup(struct ane_fw_backend *b);
-static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count);
+static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count,
+				   bool user);
 static int ane_fw_rvbar_ready(struct ane_fw_backend *b);
 
 /* A power word goes off whole, and off means target, actual and BUSY clear. */
@@ -3257,6 +3263,38 @@ static int ane_fw_bridge_show(struct seq_file *m, void *v)
 DEFINE_SHOW_ATTRIBUTE(ane_fw_bridge);
 
 /*
+ * <debugfs>/ane-h17/<dev>/reports: the last raw T2H reports the session
+ * recorded while report_record was on, see ane_h16_session_reports_show().
+ * Reading keeps them; writing anything clears them.
+ */
+static int ane_fw_reports_show(struct seq_file *m, void *v)
+{
+	return ane_h16_session_reports_show(m, m->private);
+}
+
+static int ane_fw_reports_open(struct inode *inode, struct file *file)
+{
+	return single_open_size(file, ane_fw_reports_show, inode->i_private,
+				ANE_H16_REPORTS_SHOW_SIZE);
+}
+
+static ssize_t ane_fw_reports_write(struct file *file, const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	ane_h16_session_reports_clear(((struct seq_file *)file->private_data)->private);
+	return count;
+}
+
+static const struct file_operations ane_fw_reports_fops = {
+	.owner = THIS_MODULE,
+	.open = ane_fw_reports_open,
+	.read = seq_read,
+	.write = ane_fw_reports_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/*
  * <debugfs>/ane-h17/<dev>/gate_hold_ns: how long gating stays off after
  * the last EXECUTE ended (ane_h16_session.gate_hold_ns), 0 to close it after
  * each one. The close runs from a delayed work on jiffies, so it lands on
@@ -3343,6 +3381,9 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 		debugfs_create_file_unsafe("irq_index", 0600, dir, b, &ane_fw_irq_index_fops);
 	if (bridge_record)
 		debugfs_create_file("bridge", 0400, dir, b, &ane_fw_bridge_fops);
+	/* The ring only behind a file to read it; until then the file reads empty. */
+	if (!IS_ERR(debugfs_create_file("reports", 0600, dir, &b->session, &ane_fw_reports_fops)))
+		ane_h16_session_reports_init(&b->session);
 	/* Hung-request recoveries (ane_fw_hung()), at runtime or by a sleep. */
 	debugfs_create_u64("recoveries", 0400, dir, &b->recoveries);
 	debugfs_create_u64("recover_failures", 0400, dir, &b->recover_failures);
@@ -3379,6 +3420,7 @@ static int ane_fw_program_stage(struct ane_fw_backend *b)
 		b->clpc = NULL;
 		return ret;
 	}
+	b->registered = true;
 	ane_fw_debugfs(b);
 	dev_info(&b->pdev->dev, "ANE program: session and ABI 3 node ready\n");
 	return 0;
@@ -3412,6 +3454,7 @@ static int ane_fw_register_parked(struct ane_fw_backend *b)
 		b->clpc = NULL;
 		return ret;
 	}
+	b->registered = true;
 	ane_fw_debugfs(b);
 	WRITE_ONCE(b->parked, true);
 	return 0;
@@ -3428,7 +3471,7 @@ static int ane_fw_first_bringup(struct ane_fw_backend *b)
 	if (READ_ONCE(b->stage) != ANE_STAGE_PROBED)
 		goto out;
 	for (i = 0; ret >= 0 && i < ARRAY_SIZE(steps); i++)
-		ret = ane_fw_stage_action(&b->pdev->dev, steps[i], strlen(steps[i]));
+		ret = ane_fw_stage_action(&b->pdev->dev, steps[i], strlen(steps[i]), false);
 	mutex_lock(&b->lock);
 	if (ret >= 0) {
 		b->transport.allow_free = true;
@@ -3457,13 +3500,17 @@ static ssize_t firmware_stage_show(struct device *dev, struct device_attribute *
 	return sysfs_emit(buf, "%s\n", names[READ_ONCE(b->stage)]);
 }
 
-static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count)
+static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count,
+				   bool user)
 {
 	struct ane_fw_backend *b = ane_backend;
 	enum ane_fw_stage next;
 	int ret = 0;
 
 	guard(mutex)(&b->lock);
+	/* A firmware_stage write on a live node would set its session up again. */
+	if (user && b->registered)
+		return -EBUSY;
 	if (b->stage == ANE_STAGE_QUARANTINED)
 		return -EIO;
 	if (sysfs_streq(buf, "probe")) {
@@ -3527,7 +3574,7 @@ static ssize_t firmware_stage_store(struct device *dev, struct device_attribute 
 				    const char *buf, size_t count)
 {
 	unsigned int sleep_flags = lock_system_sleep();
-	ssize_t ret = ane_fw_stage_action(dev, buf, count);
+	ssize_t ret = ane_fw_stage_action(dev, buf, count, true);
 
 	unlock_system_sleep(sleep_flags);
 	return ret;
@@ -3631,7 +3678,7 @@ static void ane_fw_start_staged(struct ane_fw_backend *b)
 
 	for (i = 0; i < ARRAY_SIZE(steps); i++) {
 		flags = lock_system_sleep();
-		ret = ane_fw_stage_action(&b->pdev->dev, steps[i], strlen(steps[i]));
+		ret = ane_fw_stage_action(&b->pdev->dev, steps[i], strlen(steps[i]), false);
 		unlock_system_sleep(flags);
 		if (ret < 0) {
 			dev_err(&b->pdev->dev, "H17 ANE: boot bring-up stopped at %s, error %zd\n",
@@ -3654,7 +3701,7 @@ static void ane_fw_start_work(struct work_struct *work)
 		return;
 	}
 	flags = lock_system_sleep();
-	ret = ane_fw_stage_action(&b->pdev->dev, "probe", strlen("probe"));
+	ret = ane_fw_stage_action(&b->pdev->dev, "probe", strlen("probe"), false);
 	if (ret >= 0) {
 		mutex_lock(&b->lock);
 		ret = ane_fw_register_parked(b);
