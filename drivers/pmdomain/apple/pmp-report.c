@@ -2733,6 +2733,25 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.defer_requests = true,
 };
 
+/*
+ * T6050 (M5 Pro/Max), from the J714s ADT ptd-range: T6041's entries 1, 480,
+ * 488 and 600, and SOC-DEV-DVFS at 0x1f0..0x21f (48 entries). The update
+ * aperture, ptd-update-reg-index 3, is base + 0x10000.
+ */
+static const struct apple_pmp_report_offsets apple_pmp_offsets_t6050 = {
+	.tgt_read = 0x1e00,
+	.tgt_write = 0x10f00,
+	.update = 0x10000,
+	.dvfs_first = 0x1f0,
+	.dvfs_count = 48,
+	.actual = 0x1e80,
+	.status = 0x10,
+	.fast_die = 0x2580,
+	.fast_die_lanes = 3,
+	.running_any = true,
+	.defer_requests = true,
+};
+
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.tgt_read = 0x1880,
 	.tgt_write = 0x10c40,
@@ -2769,8 +2788,7 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 	{ .compatible = "apple,t6030-pmp-v2-report", .data = &apple_pmp_offsets_t6030 },
 	{ .compatible = "apple,t6031-pmp-v2-report", .data = &apple_pmp_offsets_t6031 },
 	{ .compatible = "apple,t6041-pmp-v2-report", .data = &apple_pmp_offsets_t6041 },
-	/* T6050: the ADT's ptd-range lists T6041's entries at the same places. */
-	{ .compatible = "apple,t6050-pmp-v2-report", .data = &apple_pmp_offsets_t6041 },
+	{ .compatible = "apple,t6050-pmp-v2-report", .data = &apple_pmp_offsets_t6050 },
 	{ .compatible = "apple,t8112-pmp-v2-report", .data = &apple_pmp_offsets_t8112 },
 	{ .compatible = "apple,t8122-pmp-v2-report", .data = &apple_pmp_offsets_t8122 },
 	{ .compatible = "apple,t8132-pmp-v2-report", .data = &apple_pmp_offsets_t8132 },
