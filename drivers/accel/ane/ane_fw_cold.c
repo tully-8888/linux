@@ -71,6 +71,37 @@ struct ane_fw_bridge_snap {
 	u32 post[ANE_FW_BRIDGE_MAX];
 };
 
+/* T6050 native bridge rows a power-up can write (bridge_native 2). */
+#define ANE_FW_BRIDGE_NATIVE_MAX \
+	(ANE_T6050_BRIDGE_PRIMARY_ROWS + ANE_T6050_BRIDGE_SECONDARY_ROWS)
+
+/*
+ * Local diagnostic: the T6050 engine's secondary bridge window, ADT
+ * /arm-io/ane0 reg[5] (32 MiB at 0x584000000). The device tree lacks this
+ * region, so it is hard-coded here; only the span of the bridge rows
+ * (+0x0000..+0x401c) is mapped.
+ */
+#define ANE_T6050_BRIDGE2_PA 0x584000000ULL
+#define ANE_T6050_BRIDGE2_SIZE 0x4020
+
+/*
+ * bridge_native: the T6050 native bridge rows of the latest power-up
+ * attempt, in table order (primary rows, then secondary ones): each word
+ * read before its write (pre) and read back right after it (post).
+ */
+struct ane_fw_bridge_native_snap {
+	/* Power-up attempt this capture belongs to (1, 2, ...). */
+	u64 generation;
+	/* bridge_native as read for that attempt. */
+	int mode;
+	/* Rows written. */
+	unsigned int count;
+	/* The attempt reached CE ready and its rows are complete. */
+	bool valid;
+	u32 pre[ANE_FW_BRIDGE_NATIVE_MAX];
+	u32 post[ANE_FW_BRIDGE_NATIVE_MAX];
+};
+
 enum ane_fw_stage {
 	ANE_STAGE_UNVERIFIED,
 	ANE_STAGE_PROBED,
@@ -234,6 +265,14 @@ struct ane_fw_backend {
 	spinlock_t bridge_lock;
 	u64 bridge_attempts;
 	struct ane_fw_bridge_snap bridge;
+	/*
+	 * bridge_native (T6050): the secondary window (NULL if unmapped), the
+	 * power-up attempts so far and the capture of the latest, under
+	 * bridge_lock, and the capture being built, under b->lock only.
+	 */
+	void __iomem *bridge2;
+	u64 native_attempts;
+	struct ane_fw_bridge_native_snap native, native_work;
 };
 
 /* One ANE per SoC. The observer exists before platform driver registration:
@@ -2592,6 +2631,123 @@ static void ane_fw_apply_bridge_ops(struct ane_fw_backend *b)
 }
 
 /*
+ * Local diagnostic, T6050 H17 only, not qualified: write the engine bridge
+ * table the macOS 27.2 (26B123) host power-up sequence writes, decoded
+ * statically (ane_t6050_bridge_native). 0, the default: no bridge writes;
+ * 1: the 52 primary-window rows; 2: those, then the 39 secondary-window
+ * rows. Read at each power-up, so a change applies at the engine's next
+ * power-up.
+ */
+static int bridge_native;
+
+static int ane_fw_bridge_native_set(const char *val, const struct kernel_param *kp)
+{
+	int mode, ret;
+
+	ret = kstrtoint(val, 0, &mode);
+	if (ret)
+		return ret;
+	if (mode < 0 || mode > 2)
+		return -EINVAL;
+	WRITE_ONCE(*(int *)kp->arg, mode);
+	return 0;
+}
+
+static const struct kernel_param_ops ane_fw_bridge_native_ops = {
+	.set = ane_fw_bridge_native_set,
+	.get = param_get_int,
+};
+module_param_cb(bridge_native, &ane_fw_bridge_native_ops, &bridge_native, 0644);
+MODULE_PARM_DESC(bridge_native,
+		 "H17 T6050 local diag: native engine bridge rows at power-up (0 none, 1 primary, 2 both)");
+
+static bool ane_fw_bridge_native_soc(const struct ane_fw_platform *soc)
+{
+	return soc->soc == 0x6050 && soc->chip_family == 17;
+}
+
+/* Row i of the native table in write order, and its window. */
+static const struct ane_fw_bridge_op *ane_fw_bridge_native_op(unsigned int i,
+							      enum ane_fw_bridge_window *w)
+{
+	const struct ane_fw_bridge_table *t = ane_t6050_bridge_native;
+
+	*w = ANE_FW_BRIDGE_PRIMARY;
+	if (i >= t[ANE_FW_BRIDGE_PRIMARY].count) {
+		i -= t[ANE_FW_BRIDGE_PRIMARY].count;
+		*w = ANE_FW_BRIDGE_SECONDARY;
+	}
+	return &t[*w].ops[i];
+}
+
+/* A T6050 power-up attempt begins: the native capture belongs to an older one. */
+static void ane_fw_bridge_native_invalidate(struct ane_fw_backend *b)
+{
+	if (!ane_fw_bridge_native_soc(b->soc))
+		return;
+	guard(spinlock)(&b->bridge_lock);
+	b->native_attempts++;
+	b->native.valid = false;
+}
+
+/* Every row of one window, as the host does: read, write, then read back. */
+static unsigned int ane_fw_bridge_native_window(struct ane_fw_backend *b, void __iomem *base,
+						enum ane_fw_bridge_window w, unsigned int row)
+{
+	const struct ane_fw_bridge_table *t = &ane_t6050_bridge_native[w];
+	struct ane_fw_bridge_native_snap *c = &b->native_work;
+
+	for (unsigned int i = 0; i < t->count; i++, row++) {
+		void __iomem *reg = base + t->ops[i].offset;
+
+		c->pre[row] = ane_rd32(b, reg);
+		ane_wr32(b, ane_fw_bridge_op_apply(c->pre[row], &t->ops[i]), reg);
+		c->post[row] = ane_rd32(b, reg);
+	}
+	return row;
+}
+
+/*
+ * From ane_fw_power_up(), under b->lock, where the per-SoC bridge table is
+ * applied: CE reads ready and the ANE CPU is not released yet.
+ */
+static void ane_fw_apply_bridge_native(struct ane_fw_backend *b)
+{
+	struct ane_fw_bridge_native_snap *c = &b->native_work;
+	enum ane_fw_bridge_window w;
+	unsigned int n = 0, bad = 0;
+	int mode;
+
+	if (!ane_fw_bridge_native_soc(b->soc))
+		return;
+	mode = READ_ONCE(bridge_native);
+	if (mode >= 1)
+		n = ane_fw_bridge_native_window(b, b->engine, ANE_FW_BRIDGE_PRIMARY, n);
+	if (mode >= 2) {
+		if (b->bridge2)
+			n = ane_fw_bridge_native_window(b, b->bridge2, ANE_FW_BRIDGE_SECONDARY, n);
+		else
+			dev_warn_once(&b->pdev->dev,
+				      "H17 ANE: bridge_native 2: secondary window not mapped; primary rows only\n");
+	}
+	for (unsigned int i = 0; i < n; i++)
+		if (c->post[i] != ane_fw_bridge_op_apply(c->pre[i], ane_fw_bridge_native_op(i, &w)))
+			bad++;
+	scoped_guard(spinlock, &b->bridge_lock) {
+		b->native.generation = b->native_attempts;
+		b->native.mode = mode;
+		b->native.count = n;
+		memcpy(b->native.pre, c->pre, n * sizeof(*c->pre));
+		memcpy(b->native.post, c->post, n * sizeof(*c->post));
+		b->native.valid = true;
+	}
+	if (mode)
+		dev_info(&b->pdev->dev,
+			 "H17 ANE: bridge_native %d: %u rows written, %u read back other than expected\n",
+			 mode, n, bad);
+}
+
+/*
  * ANE_SYS on, then the child power steps from the cold state, then (for a
  * cold boot) the engine's reset values, CE, and any per-SoC engine bridge
  * register updates. At boot and again after a power-down for sleep.
@@ -2607,6 +2763,7 @@ static int ane_fw_power_up(struct ane_fw_backend *b, bool raw_boot, bool cold_en
 	int ret;
 
 	ane_fw_bridge_invalidate(b);
+	ane_fw_bridge_native_invalidate(b);
 	/* Taken once; a failed attempt keeps it for the retry or the quarantine. */
 	if (!b->power_ref && !b->in_rpm) {
 		ret = pm_runtime_resume_and_get(b->power);
@@ -2660,6 +2817,7 @@ static int ane_fw_power_up(struct ane_fw_backend *b, bool raw_boot, bool cold_en
 		ane_fw_bridge_read(b, ref, pre, n);
 	}
 	ane_fw_apply_bridge_ops(b);
+	ane_fw_apply_bridge_native(b);
 	if (ref) {
 		if (b->soc->bridge_op_count)
 			ane_fw_bridge_read(b, ref, post, n);
@@ -3295,6 +3453,46 @@ static const struct file_operations ane_fw_reports_fops = {
 };
 
 /*
+ * <debugfs>/ane-h17/<dev>/bridge_native, T6050: the native bridge capture of
+ * the latest power-up attempt, never a live read. A header, then per row
+ * written: window, offset, the word before the write, the word read back
+ * after it, and the expected (pre & ~mask) | value.
+ */
+static int ane_fw_bridge_native_show(struct seq_file *m, void *v)
+{
+	struct ane_fw_backend *b = m->private;
+	struct ane_fw_bridge_native_snap *snap;
+	enum ane_fw_bridge_window w;
+	u64 attempts;
+
+	snap = kmalloc_obj(*snap);
+	if (!snap)
+		return -ENOMEM;
+	scoped_guard(spinlock, &b->bridge_lock) {
+		attempts = b->native_attempts;
+		*snap = b->native;
+	}
+	if (!snap->valid) {
+		seq_printf(m, "generation %llu: no completed capture for this attempt\n",
+			   attempts);
+		kfree(snap);
+		return 0;
+	}
+	seq_printf(m, "generation %llu mode %d rows %u\n", snap->generation, snap->mode,
+		   snap->count);
+	for (unsigned int i = 0; i < snap->count; i++) {
+		const struct ane_fw_bridge_op *op = ane_fw_bridge_native_op(i, &w);
+
+		seq_printf(m, "%s 0x%04x 0x%08x 0x%08x 0x%08x\n",
+			   w == ANE_FW_BRIDGE_PRIMARY ? "primary" : "secondary", op->offset,
+			   snap->pre[i], snap->post[i], ane_fw_bridge_op_apply(snap->pre[i], op));
+	}
+	kfree(snap);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ane_fw_bridge_native);
+
+/*
  * <debugfs>/ane-h17/<dev>/gate_hold_ns: how long gating stays off after
  * the last EXECUTE ended (ane_h16_session.gate_hold_ns), 0 to close it after
  * each one. The close runs from a delayed work on jiffies, so it lands on
@@ -3384,6 +3582,8 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 	/* The ring only behind a file to read it; until then the file reads empty. */
 	if (!IS_ERR(debugfs_create_file("reports", 0600, dir, &b->session, &ane_fw_reports_fops)))
 		ane_h16_session_reports_init(&b->session);
+	if (ane_fw_bridge_native_soc(b->soc))
+		debugfs_create_file("bridge_native", 0400, dir, b, &ane_fw_bridge_native_fops);
 	/* Hung-request recoveries (ane_fw_hung()), at runtime or by a sleep. */
 	debugfs_create_u64("recoveries", 0400, dir, &b->recoveries);
 	debugfs_create_u64("recover_failures", 0400, dir, &b->recover_failures);
@@ -3729,6 +3929,8 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 		iounmap(b->pmgr);
 	if (b->gate)
 		iounmap(b->gate);
+	if (b->bridge2)
+		iounmap(b->bridge2);
 	for (i = 0; i < ANE_FW_IRQ_LINES; i++)
 		if (b->irq_lines[i] >= 0)
 			free_irq(b->irq_lines[i], b);
@@ -3751,6 +3953,21 @@ static int ane_fw_window(struct ane_fw_backend *b, unsigned int index, void __io
 	b->window[index].pa = res.start;
 	b->window[index].size = resource_size(&res);
 	return 0;
+}
+
+/*
+ * bridge_native: map the secondary bridge window once, mapped the way the
+ * engine window is (non-posted where the bus asks for it). Mapping touches
+ * no hardware; a failure only leaves bridge_native 2 at the primary rows.
+ */
+static void ane_fw_bridge_native_map(struct ane_fw_backend *b, struct device_node *np)
+{
+	struct resource res;
+
+	if (!of_address_to_resource(np, 0, &res) && (res.flags & IORESOURCE_MEM_NONPOSTED))
+		b->bridge2 = ioremap_np(ANE_T6050_BRIDGE2_PA, ANE_T6050_BRIDGE2_SIZE);
+	else
+		b->bridge2 = ioremap(ANE_T6050_BRIDGE2_PA, ANE_T6050_BRIDGE2_SIZE);
 }
 
 int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platform *soc)
@@ -3848,6 +4065,8 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		ret = ane_fw_window(b, 2, b->gate, np, 2);
 	if (ret)
 		goto fail;
+	if (ane_fw_bridge_native_soc(soc))
+		ane_fw_bridge_native_map(b, np);
 	/*
 	 * The marker survives a kexec. Read PMGR (safe in any power state) and
 	 * start only if the ANE CPU and sub-block are still off, never in a

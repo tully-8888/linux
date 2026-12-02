@@ -139,6 +139,26 @@ struct ane_fw_platform {
 	const char *build_name;
 };
 
+/*
+ * Local diagnostic: the T6050 native engine bridge table, one part per
+ * window, applied only on request (ane_fw_cold.c, bridge_native).
+ */
+enum ane_fw_bridge_window {
+	ANE_FW_BRIDGE_PRIMARY,
+	ANE_FW_BRIDGE_SECONDARY,
+	ANE_FW_BRIDGE_WINDOWS,
+};
+
+#define ANE_T6050_BRIDGE_PRIMARY_ROWS 52
+#define ANE_T6050_BRIDGE_SECONDARY_ROWS 39
+
+struct ane_fw_bridge_table {
+	const struct ane_fw_bridge_op *ops;
+	unsigned int count;
+};
+
+extern const struct ane_fw_bridge_table ane_t6050_bridge_native[ANE_FW_BRIDGE_WINDOWS];
+
 static inline u32 ane_fw_bridge_op_apply(u32 current_val,
 					 const struct ane_fw_bridge_op *op)
 {
