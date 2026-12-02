@@ -245,6 +245,8 @@ enum v4l2_colorfx {
  * new picture while earlier queued pictures still read it as a reference.
  * The driver holds the new picture until it can no longer overwrite data
  * those pictures read, so userspace need not wait for them to complete.
+ * This holds only while the buffer keeps the same memory: queueing it with
+ * a different DMA-BUF or plane length still requires waiting for them.
  */
 #define V4L2_CID_APPLE_AVD_AV1_REF_REUSE	(V4L2_CID_USER_APPLE_AVD_BASE + 0)
 
