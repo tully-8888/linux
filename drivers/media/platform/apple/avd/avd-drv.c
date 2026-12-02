@@ -114,22 +114,88 @@ void fill_ix_comp(struct avd_comp *comp, u32 depth, u32 width, u32 height)
 	comp->size = y + y_meta + uv + uv_meta;
 }
 
+/*
+ * Find the CAPTURE buffer holding the reference picture @timestamp and pin it
+ * for the frame being built, which releases it when it retires. CAPTURE
+ * reprepare runs under the queue lock, not the queue mutex this runs under:
+ * avd_buf_cleanup() forgets the timestamp of a buffer whose memory goes away
+ * and waits for its pins, so a buffer found here keeps the memory holding its
+ * picture until the frame retires. Returns NULL for a missing reference.
+ */
+struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp)
+{
+	struct avd_frame *f = ctx->dev->building;
+	struct avd_decoded_buffer *buf;
+	struct vb2_buffer *vb;
+	unsigned int i;
+
+	if (WARN_ON_ONCE(!f || f->ctx != ctx))
+		return NULL;
+
+	spin_lock(&ctx->ref_lock);
+	vb = vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q, timestamp);
+	if (vb && (!vb2_plane_cookie(vb, 0) ||
+		   (vb->memory == VB2_MEMORY_DMABUF &&
+		    !vb->planes[0].dbuf_mapped)))
+		vb = NULL;
+	if (vb) {
+		buf = vb2_to_avd_decoded_buf(vb);
+		for (i = 0; i < f->num_refs; i++)
+			if (f->refs[i] == buf)
+				break;
+		if (i == f->num_refs) {
+			/* A DPB names at most AVD_MAX_REFS pictures. */
+			if (WARN_ON_ONCE(i == ARRAY_SIZE(f->refs))) {
+				vb = NULL;
+			} else {
+				f->refs[f->num_refs++] = buf;
+				buf->pins++;
+			}
+		}
+	}
+	spin_unlock(&ctx->ref_lock);
+
+	return vb;
+}
+
+/* A missing reference reads the destination buffer instead. */
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
 {
-	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
-	struct vb2_queue *cap_q = &m2m_ctx->cap_q_ctx.q;
-	struct vb2_buffer *buf;
+	struct vb2_buffer *buf = avd_find_ref(ctx, timestamp);
 
-	/*
-	 * If a ref is unused or invalid, address of current destination
-	 * buffer is returned.
-	 */
-	buf = vb2_find_buffer(cap_q, timestamp);
-	if (!buf)
-		buf = &dst->vb2_buf;
+	return vb2_to_avd_decoded_buf(buf ?: &dst->vb2_buf);
+}
 
-	return vb2_to_avd_decoded_buf(buf);
+/* Called once @f no longer owns DMA: retired, or never handed over. */
+void avd_frame_put_refs(struct avd_frame *f)
+{
+	struct avd_ctx *ctx = f->ctx;
+	bool wake = false;
+	unsigned int i;
+
+	if (!f->num_refs)
+		return;
+
+	spin_lock(&ctx->ref_lock);
+	for (i = 0; i < f->num_refs; i++)
+		wake |= !--f->refs[i]->pins;
+	f->num_refs = 0;
+	spin_unlock(&ctx->ref_lock);
+	if (wake)
+		wake_up_all(&ctx->ref_wait);
+}
+
+/* Changes whenever a CAPTURE buffer of @ctx loses its memory. */
+u32 avd_ref_gen(struct avd_ctx *ctx)
+{
+	u32 gen;
+
+	spin_lock(&ctx->ref_lock);
+	gen = ctx->ref_gen;
+	spin_unlock(&ctx->ref_lock);
+
+	return gen;
 }
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments)
@@ -231,6 +297,8 @@ static int avd_open(struct file *filp)
 
 	INIT_LIST_HEAD(&ctx->queue_node);
 	ctx->next_dep = AVD_DEP_PREV_DONE;
+	spin_lock_init(&ctx->ref_lock);
+	init_waitqueue_head(&ctx->ref_wait);
 
 	avd_reset_coded_fmt(ctx);
 	avd_reset_decoded_fmt(ctx);

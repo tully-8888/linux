@@ -18,6 +18,7 @@
 #include <linux/firmware.h>
 #include <linux/iommu.h>
 #include <linux/spinlock.h>
+#include <linux/wait.h>
 
 #include "avd-pm.h"
 #include <linux/workqueue.h>
@@ -153,6 +154,8 @@ struct avd_decoded_buffer {
 	bool grey_chroma_10bit;
 	/* Codec scratch bank + 1 of the picture decoded into this buffer */
 	u8 bank;
+	/* Frames in flight that read this buffer, under avd_ctx.ref_lock */
+	unsigned int pins;
 
 	union {
 		struct avd_vp9_decoded_buffer_info vp9;
@@ -167,8 +170,11 @@ vb2_to_avd_decoded_buf(struct vb2_buffer *buf)
 	return container_of(buf, struct avd_decoded_buffer, base.vb.vb2_buf);
 }
 
+struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp);
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp);
+void avd_frame_put_refs(struct avd_frame *f);
+u32 avd_ref_gen(struct avd_ctx *ctx);
 
 struct avd_coded_fmt_ops {
 	void (*adjust_decoded_fmt)(struct avd_ctx *ctx,
@@ -373,6 +379,14 @@ struct avd_ctx {
 	dma_addr_t job_fifo;
 	struct avd_job job;
 	struct avd_buf inst;
+
+	/*
+	 * Reference pins of the CAPTURE buffers, and the count of their
+	 * buffers that lost their memory, see avd_find_ref().
+	 */
+	spinlock_t ref_lock;
+	wait_queue_head_t ref_wait;
+	u32 ref_gen;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);

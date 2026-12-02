@@ -138,6 +138,9 @@ static dma_addr_t vb2_dma_contig_plane_dma_addr(struct vb2_buffer *b, int p)
 { (void)p; return b->dma; }
 static struct vb2_buffer *vb2_find_buffer(void *q, u64 t)
 { (void)q; (void)t; return NULL; }
+static struct vb2_buffer *avd_find_ref(struct avd_ctx *c, u64 t)
+{ (void)c; (void)t; return NULL; }
+static u32 avd_ref_gen(struct avd_ctx *c) { (void)c; return 0; }
 static void *vb2_plane_cookie(struct vb2_buffer *b, unsigned int p)
 { (void)p; return &b->dma; }
 #define VB2_MEMORY_DMABUF 4

@@ -89,6 +89,7 @@ static void avd_retire(struct avd_dev *avd)
 			} else if (ctx->coded_fmt_desc->ops->done) {
 				ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
 			}
+			avd_frame_put_refs(f);
 			if (ctx->coded_fmt_desc->frame_ops && f->src->vb2_buf.req_obj.req)
 				v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req,
 							   &ctx->ctrl_hdl);
@@ -514,6 +515,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 			ops->retire(ctx, f, VB2_BUF_STATE_DONE);
 		else if (!ops && ctx->coded_fmt_desc->ops->done)
 			ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, VB2_BUF_STATE_DONE);
+		avd_frame_put_refs(f);
 		if (ops && f->src->vb2_buf.req_obj.req)
 			v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
 		spin_lock_irqsave(&avd->queue_lock, flags);
