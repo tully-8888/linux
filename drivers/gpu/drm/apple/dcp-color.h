@@ -22,6 +22,7 @@ struct dcp_color_request {
 	u8 color_format;	/* enum drm_connector_color_format */
 	u8 broadcast_rgb;	/* enum drm_hdmi_broadcast_rgb */
 	u8 max_bpc;		/* 0 (uncapped) or 8..12 */
+	bool hdmi;
 	bool allow_hdr;
 	bool allow_dsc;
 	bool allow_unsafe_sdr;
@@ -304,6 +305,7 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 		for (i = 0; i < mode->nr_colors; i++) {
 			const struct dcp_color_entry *e = &mode->colors[i];
 			u8 fmt = dcp_color_entry_format(e);
+			u8 depth_limit = max_bpc;
 			u32 rank;
 
 			if ((e->flags & DCP_COLOR_FLAG_UNSAFE) && !allow_unsafe)
@@ -314,7 +316,11 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 			if (allow_unsafe && hdr && mode->sdr_unsafe_max_bpp &&
 			    dcp_color_wire_bpp(fmt, e->depth) > mode->sdr_unsafe_max_bpp)
 				continue;
-			if (e->depth > max_bpc)
+			/* HDMI 4:2:2 packs up to 12 bpc at the 8-bpc TMDS rate. */
+			if (req->hdmi && hdr && !allow_unsafe && max_bpc >= 8 &&
+			    dcp_color_format_is_ycbcr422(fmt))
+				depth_limit = 12;
+			if (e->depth > depth_limit)
 				continue;
 			if (!dcp_color_eotf_matches(e->eotf, req))
 				continue;

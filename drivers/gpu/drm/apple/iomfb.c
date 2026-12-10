@@ -5944,6 +5944,8 @@ static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		.broadcast_rgb = conn_state ? conn_state->hdmi.broadcast_rgb :
 					      DRM_HDMI_BROADCAST_RGB_AUTO,
 		.max_bpc = conn_state ? conn_state->max_requested_bpc : 0,
+		.hdmi = conn_state &&
+			conn_state->connector->connector_type == DRM_MODE_CONNECTOR_HDMIA,
 		.allow_hdr = dcp_hdr_output_supported(dcp),
 		.allow_dsc = READ_ONCE(dcp->iomfb_template_pq) && !dcp_has_panel(dcp),
 		.allow_unsafe_sdr = dcp->hw.iomfb_method_profile !=

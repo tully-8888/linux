@@ -454,6 +454,53 @@ static void color_no_dsc_picks_uncompressed_pq(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
 }
 
+static void color_hdmi_422_max_bpc(struct kunit *test)
+{
+	struct dcp_display_mode *mode = kunit_kzalloc(test, sizeof(*mode), GFP_KERNEL);
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_SMPTE_ST2084,
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.max_bpc = 10,
+		.allow_hdr = true,
+		.hdmi = true,
+	};
+	const struct dcp_color_mode *programmed;
+	struct dcp_color_mode out;
+
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	mode->nr_colors = 2;
+	mode->colors[0] = (struct dcp_color_entry) {
+		.id = 1, .depth = 10, .format = DCP_COLOR_FORMAT_RGB,
+		.eotf = DCP_EOTF_ST_2084, .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+		.flags = DCP_COLOR_FLAG_UNSAFE,
+	};
+	mode->colors[1] = (struct dcp_color_entry) {
+		.id = 2, .depth = 12, .format = DCP_COLOR_FORMAT_YCBCR422,
+		.eotf = DCP_EOTF_ST_2084, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+	};
+
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 2);
+	req.max_bpc = 8;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 2);
+	KUNIT_ASSERT_EQ(test, dcp_resolve_modeset_color(mode, &req, true, &out, &programmed), 0);
+	KUNIT_EXPECT_PTR_EQ(test, programmed, &out);
+	KUNIT_EXPECT_EQ(test, mode->color_mode_id, 2);
+
+	req.max_bpc = 10;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_RGB444;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO;
+	req.hdmi = false;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+
+	req.hdmi = true;
+	req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+	mode->colors[1].eotf = DCP_EOTF_SDR_GAMMA;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+}
+
 /*
  * The iomfb_modeset() fallback must never hand a clockless engine a
  * DSC-required PQ element or leave it on a DSC-required SDR default.
@@ -3162,6 +3209,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),
 	KUNIT_CASE(color_no_dsc_survives_full_cache),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed_pq),
+	KUNIT_CASE(color_hdmi_422_max_bpc),
 	KUNIT_CASE(color_modeset_fallback_respects_no_dsc),
 	KUNIT_CASE(parser_score_presence),
 	KUNIT_CASE(parser_legacy_ties),
