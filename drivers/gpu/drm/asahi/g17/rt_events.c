@@ -31,8 +31,8 @@ struct asahi_g17_rt_sub {
 	struct dma_fence_cb cb;
 	struct dma_fence *wait_fence;
 	atomic_t cb_done;
-	atomic_t draining;
-	atomic_t recheck;
+	bool draining;
+	bool recheck;
 	bool (*fn)(void *, bool);
 	void (*wdog_fn)(void *);
 	void *ctx;
@@ -173,31 +173,36 @@ static void asahi_g17_rt_sub_leave(struct asahi_g17_rt_sub *sub)
 
 static void asahi_g17_rt_sub_run(struct asahi_g17_rt_sub *sub, bool nonblocking)
 {
-	bool needs_worker = false;
+	unsigned long flags;
+	bool needs_worker;
 
-	if (!asahi_g17_rt_sub_enter(sub))
-		return;
-	if (atomic_cmpxchg(&sub->draining, 0, 1) != 0) {
-		atomic_set_release(&sub->recheck, 1);
-		if (nonblocking)
-			asahi_g17_rt_sub_queue_locked(sub);
-		asahi_g17_rt_sub_leave(sub);
-		return;
+	/*
+	 * Claim the drain or leave a wake for its owner under the same lock.
+	 * A separate busy check and recheck store can strand the wake if the
+	 * owner releases the drain between the two.
+	 */
+	spin_lock_irqsave(&sub->lock, flags);
+	if (sub->stopping)
+		goto out;
+	if (sub->draining) {
+		sub->recheck = true;
+		goto out;
 	}
-	for (;;) {
-		atomic_set(&sub->recheck, 0);
-		if (READ_ONCE(sub->stopping))
-			break;
-		needs_worker = sub->fn(sub->ctx, nonblocking);
-		if (needs_worker)
-			break;
-		if (!atomic_xchg(&sub->recheck, 0))
-			break;
-	}
-	atomic_set_release(&sub->draining, 0);
-	if (needs_worker || atomic_read_acquire(&sub->recheck))
-		asahi_g17_rt_sub_queue_locked(sub);
-	asahi_g17_rt_sub_leave(sub);
+	sub->draining = true;
+	sub->active_runs++;
+	spin_unlock_irqrestore(&sub->lock, flags);
+
+	needs_worker = sub->fn(sub->ctx, nonblocking);
+
+	/* Leave any further pass to the submit worker, off the event thread. */
+	spin_lock_irqsave(&sub->lock, flags);
+	sub->draining = false;
+	sub->active_runs--;
+	if ((needs_worker || sub->recheck) && !sub->stopping && sub->worker)
+		kthread_queue_work(sub->worker, &sub->work);
+	sub->recheck = false;
+out:
+	spin_unlock_irqrestore(&sub->lock, flags);
 }
 
 void asahi_g17_rt_ev_begin_inline(void)
@@ -317,8 +322,6 @@ struct asahi_g17_rt_sub *asahi_g17_rt_sub_create(const char *name,
 	sub->wdog_fn = wdog_fn;
 	sub->ctx = ctx;
 	atomic_set(&sub->cb_done, 1);
-	atomic_set(&sub->draining, 0);
-	atomic_set(&sub->recheck, 0);
 	kthread_init_work(&sub->work, asahi_g17_rt_sub_work);
 	INIT_DELAYED_WORK(&sub->wdog, asahi_g17_rt_sub_wdog_work);
 	sub->worker = kthread_create_worker(0, "%s", name);
