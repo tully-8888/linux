@@ -123,6 +123,7 @@ struct t6050_dp {
 	bool enabled, faulted;
 	bool typec, reverse, multifunction;
 	bool fixed_sleep_stopped;
+	bool fixed_off;		/* a fixed DP PHY its consumer powered off */
 	struct apple_rtkit *rtkit;
 	void __iomem *fw_data;
 	bool fw_running;
@@ -421,6 +422,8 @@ static int atc_start(struct t6050_dp *dp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(atc_start, dp);
+
 	if (dp->faulted)
 		return -EIO;
 	if (dp->enabled)
@@ -653,9 +656,16 @@ static int t6050_dp_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	guard(mutex)(&dp->lock);
 	if (dp->s2idle_frozen)
 		return -EBUSY;
-	if (mode == PHY_MODE_DP)
-		return dp->typec ? (dp->enabled ? 0 : -ENOLINK) : atc_start(dp);
-	/* A fixed DP PHY stays started (see t6050_dp_start_fixed()): only its link goes down. */
+	if (mode == PHY_MODE_DP) {
+		/*
+		 * A display processor can ask for this late, after its driver powered the
+		 * PHY off: only t6050_dp_power_on() starts it then.
+		 */
+		if (dp->typec || dp->fixed_off)
+			return dp->enabled ? 0 : -ENOLINK;
+		return atc_start(dp);
+	}
+	/* A fixed DP PHY stays started until t6050_dp_power_off(): only its link goes down. */
 	if (mode == PHY_MODE_INVALID)
 		return dp->combo || !dp->typec ? atc_link_rate(dp, -1) : atc_stop(dp);
 	return -EINVAL;
@@ -729,28 +739,45 @@ static int t6050_dp_configure(struct phy *phy, union phy_configure_opts *opts)
 	return 0;
 }
 
+/*
+ * Only a fixed DP PHY is its consumer's to power: a Type-C PHY's mux starts and
+ * stops it.
+ */
 static int t6050_dp_power_on(struct phy *phy)
 {
 	struct t6050_dp *dp = phy_get_drvdata(phy);
+	int ret;
 
 	if (dp->typec || dp->combo)
 		return 0;
 	guard(mutex)(&dp->lock);
 	if (dp->s2idle_frozen)
 		return -EBUSY;
-	return atc_start(dp);
+	ret = atc_start(dp);
+	if (!ret)
+		dp->fixed_off = false;
+	return ret;
 }
 
 static int t6050_dp_power_off(struct phy *phy)
 {
 	struct t6050_dp *dp = phy_get_drvdata(phy);
+	int ret;
 
 	if (dp->typec || dp->combo)
 		return 0;
 	guard(mutex)(&dp->lock);
 	if (dp->s2idle_frozen)
 		return -EBUSY;
-	return atc_stop(dp);
+	ret = atc_stop(dp);
+	if (ret && !dp->enabled && !dp->faulted) {
+		/* Stopped, with a domain still held: the next power-on has to start it. */
+		dev_warn(dp->dev, "fixed DP PHY stopped, but kept a power domain: %d\n", ret);
+		ret = 0;
+	}
+	if (!ret)
+		dp->fixed_off = true;
+	return ret;
 }
 
 static const struct phy_ops t6050_dp_ops = {
@@ -1036,7 +1063,8 @@ static int t6050_typec_register(struct t6050_dp *dp)
  * has nothing that starts it before the display processor connects: a Type-C PHY is started by its
  * mux, and the display processor only asks for DisplayPort mode (t6050_dp_set_mode()) once the link
  * is up. Firmware 27 does not get that far with the PHY off: the connect fails with link faults
- * 22/24 on the PHY's target. Start it once here; it stays started until shutdown.
+ * 22/24 on the PHY's target. Start it once here; it stays started until shutdown, or until a
+ * display processor that took it with phy_power_on() gives it back while nothing is plugged in.
  */
 static void t6050_dp_start_fixed(struct t6050_dp *dp)
 {
@@ -1918,7 +1946,9 @@ MODULE_DESCRIPTION("Apple T6050 DisplayPort and Type-C USB combo PHY");
 struct t6050_dp_pm_test_ctx {
 	bool fw_resume;
 	bool cold_restore;
+	unsigned int atc_start_calls;
 	unsigned int atc_stop_calls;
+	int atc_stop_ret;
 	unsigned int start_fixed_calls;
 	unsigned int combo_suspend_calls;
 	unsigned int combo_start_calls;
@@ -1949,6 +1979,16 @@ static int t6050_dp_test_atc_stop(struct t6050_dp *dp)
 	ctx->atc_stop_calls++;
 	dp->enabled = false;
 	dp->rate = -1;
+	return ctx->atc_stop_ret;
+}
+
+static int t6050_dp_test_atc_start(struct t6050_dp *dp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t6050_dp_pm_test_ctx *ctx = test->priv;
+
+	ctx->atc_start_calls++;
+	dp->enabled = true;
 	return 0;
 }
 
@@ -2193,9 +2233,89 @@ static void t6050_dp_usb_sleep_prepare_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_FINISH), 0);
 }
 
+/* The display processor powers a fixed DP PHY (HDMI); a Type-C PHY is its mux's. */
+static void t6050_dp_fixed_power_test(struct kunit *test)
+{
+	struct t6050_dp_pm_test_ctx ctx = {};
+	struct t6050_dp *dp;
+	struct phy *phy;
+
+	test->priv = &ctx;
+	phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	kunit_activate_static_stub(test, t6050_dp_resume_via_firmware,
+				   t6050_dp_test_resume_via_firmware);
+	kunit_activate_static_stub(test, t6050_dp_hibernate_restored_cold,
+				   t6050_dp_test_hibernate_restored_cold);
+	kunit_activate_static_stub(test, atc_start, t6050_dp_test_atc_start);
+	kunit_activate_static_stub(test, atc_stop, t6050_dp_test_atc_stop);
+
+	dp = t6050_dp_test_alloc(test, "t6050-fixed-power", false, false);
+	phy_set_drvdata(phy, dp);
+
+	/* A consumer that leaves the power alone starts it with the mode, as before. */
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.set_mode(phy, PHY_MODE_DP, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_start_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dp->enabled);
+	dp->rate = 2;
+
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_stop_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dp->enabled);
+
+	/* A late activation by the display firmware does not start it again. */
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.set_mode(phy, PHY_MODE_DP, 0), -ENOLINK);
+	KUNIT_EXPECT_EQ(test, ctx.atc_start_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dp->enabled);
+
+	/* A PHY powered off before a sleep is not the sleep's to start again. */
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.poweroff_late(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_stop_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dp->fixed_sleep_stopped);
+	ctx.cold_restore = true;
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore_noirq(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.set_mode(phy, PHY_MODE_DP, 0), -ENOLINK);
+	KUNIT_EXPECT_EQ(test, ctx.atc_start_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dp->enabled);
+
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_on(phy), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_start_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, dp->enabled);
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.set_mode(phy, PHY_MODE_DP, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_start_calls, 3U);
+
+	/* Stopped with a domain still held: off, so that the next power-on starts it. */
+	ctx.atc_stop_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_stop_calls, 2U);
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_on(phy), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_start_calls, 4U);
+
+	/* A PHY that failed a step is in an unknown state: the consumer keeps it. */
+	kunit_deactivate_static_stub(test, atc_start);
+	kunit_deactivate_static_stub(test, atc_stop);
+	dp->faulted = true;
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_off(phy), -EIO);
+	KUNIT_EXPECT_TRUE(test, dp->enabled);
+	KUNIT_EXPECT_FALSE(test, dp->fixed_off);
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_on(phy), -EIO);
+
+	/* Neither a Type-C PHY nor a combo PHY is touched, not even a faulted one. */
+	dp->typec = true;
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_on(phy), 0);
+	dp->typec = false;
+	dp->combo = true;
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, t6050_dp_ops.power_on(phy), 0);
+	KUNIT_EXPECT_TRUE(test, dp->enabled);
+}
+
 static struct kunit_case t6050_dp_pm_test_cases[] = {
 	KUNIT_CASE(t6050_dp_hibernation_pm_test),
 	KUNIT_CASE(t6050_dp_usb_sleep_prepare_test),
+	KUNIT_CASE(t6050_dp_fixed_power_test),
 	{}
 };
 

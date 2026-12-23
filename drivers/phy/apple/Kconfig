@@ -110,7 +110,8 @@ config PHY_APPLE_T6050_DP_KUNIT_TEST
 	default KUNIT_ALL_TESTS
 	help
 	  Build KUnit tests for the Apple T6050 DisplayPort and Type-C combo
-	  PHY driver into the driver. They verify hibernation poweroff and
-	  cold restore state transitions without accessing real hardware.
+	  PHY driver into the driver. They verify hibernation poweroff,
+	  cold restore and fixed PHY power state transitions without
+	  accessing real hardware.
 
 	  If unsure, say N.
