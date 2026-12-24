@@ -221,6 +221,48 @@ static void test_tone_shaping(struct kunit *test)
 				     30, 0xa8, MAGICMOUSE_CLICK_MEDIUM);
 }
 
+/* A repeated tone must not get the first tone's boost a second time. */
+static void test_firm_first_tone(struct kunit *test)
+{
+	static const u8 press[] = {
+		0x01, 21, 101,
+		0x03, 2, 34, 72, 73,
+		0x03, 2, 34, 72, 73,
+	};
+	u8 body[sizeof(press)];
+
+	memcpy(body, press, sizeof(body));
+	magicmouse_haptic_shape_body(body, sizeof(body),
+				     HID_HP_WAVEFORMPRESS & HID_USAGE,
+				     26, 101, MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_EQ(test, body[4], 4);
+	KUNIT_EXPECT_EQ(test, body[9], 3);
+
+	/* A different first tone with the same amplitude scales normally. */
+	memcpy(body, press, sizeof(body));
+	body[7]++;
+	magicmouse_haptic_shape_body(body, sizeof(body),
+				     HID_HP_WAVEFORMPRESS & HID_USAGE,
+				     26, 101, MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_EQ(test, body[4], 3);
+
+	memcpy(body, press, sizeof(body));
+	magicmouse_haptic_shape_body(body, sizeof(body),
+				     APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE,
+				     36, 101, MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_EQ(test, body[4], 3);
+	KUNIT_EXPECT_EQ(test, body[9], 3);
+
+	/* A partial record leaves every tone untouched. */
+	memcpy(body, press, sizeof(body));
+	magicmouse_haptic_shape_body(body, sizeof(body) - 1,
+				     HID_HP_WAVEFORMPRESS & HID_USAGE,
+				     26, 101, MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_MEMEQ(test, body + MAGICMOUSE_WF_HDR_LEN,
+			   press + MAGICMOUSE_WF_HDR_LEN,
+			   sizeof(body) - MAGICMOUSE_WF_HDR_LEN);
+}
+
 static void test_threshold_scaling_and_hysteresis(struct kunit *test)
 {
 	enum magicmouse_click_level lvl;
@@ -1251,6 +1293,7 @@ static struct kunit_case magicmouse_haptic_test_cases[] = {
 	KUNIT_CASE(test_mtp_light_and_firm_scaling),
 	KUNIT_CASE(test_spi_and_overrides),
 	KUNIT_CASE(test_tone_shaping),
+	KUNIT_CASE(test_firm_first_tone),
 	KUNIT_CASE(test_threshold_scaling_and_hysteresis),
 	KUNIT_CASE(test_force_filter_and_tap_rejection),
 	KUNIT_CASE(test_force_palm_flicker),
