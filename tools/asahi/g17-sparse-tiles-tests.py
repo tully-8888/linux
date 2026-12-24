@@ -105,6 +105,10 @@ mod mmu {
     }
 }
 
+mod gem {
+    pub const POPULATE_RESERVE_FEATURE: u64 = 1 << 50;
+}
+
 mod module_parameters {
     pub struct Param(u32);
     impl Param {

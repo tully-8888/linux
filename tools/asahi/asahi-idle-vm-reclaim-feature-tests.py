@@ -41,11 +41,11 @@ def backends(mutation):
             files[rel] = text
     if mutation == 'drop-g16':
         helpers['g16/params.rs'] = helpers['g16/params.rs'].replace(
-            '        | ' + REPORT + ';\n', ';\n', 1)
+            '        | ' + REPORT + '\n', '', 1)
     elif mutation == 'drop-g17':
         files['g17/mod.rs'] = files['g17/mod.rs'].replace('                | ' + REPORT + '\n', '', 1)
     elif mutation == 'drop-m5':
-        files['m5/drm.rs'] = files['m5/drm.rs'].replace('params.features |= ' + REPORT + ';', '', 1)
+        files['m5/drm.rs'] = files['m5/drm.rs'].replace(REPORT + ' | ', '', 1)
     elif mutation == 'report-g15':
         files['g15/mod.rs'] = files['g15/mod.rs'].replace(
             'fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {',

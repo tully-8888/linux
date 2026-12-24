@@ -131,6 +131,10 @@ mod mmu {
     }
 }
 
+mod gem {
+    pub const POPULATE_RESERVE_FEATURE: u64 = 1 << 50;
+}
+
 mod hw {
     #[derive(Clone, Copy)]
     #[repr(u32)]

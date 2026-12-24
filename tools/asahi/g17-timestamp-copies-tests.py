@@ -306,6 +306,10 @@ mod mmu {
     pub fn idle_vm_reclaim_feature() -> u64 { 0 }
 }
 
+mod gem {
+    pub const POPULATE_RESERVE_FEATURE: u64 = 1 << 50;
+}
+
 mod module_parameters {
     pub struct Param(u32);
     impl Param { pub fn value(&self) -> u32 { self.0 } }
