@@ -26,6 +26,8 @@ struct btrfs_dio_data {
 	bool updated_isize;
 	bool sync_direct_read;
 	bool sync_direct_write;
+	/* The buffer cannot fault: registered io_uring buffers, kernel pages. */
+	bool nofault_buffer;
 	bool shared_ordered;
 	struct btrfs_bio *deferred_csum_bbio;
 };
@@ -461,8 +463,13 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 	 * the rest of the pages, and then submit the io for the rest of the
 	 * range.  However we don't have that currently, so simply return
 	 * -EAGAIN at this point so that the normal path is used.
+	 *
+	 * A buffer that is already pinned cannot fault, so none of this applies
+	 * to it.  A read that needs more than one extent still gets -EAGAIN
+	 * further down.
 	 */
-	if (!write && (flags & IOMAP_NOWAIT) && length > PAGE_SIZE)
+	if (!write && (flags & IOMAP_NOWAIT) && length > PAGE_SIZE &&
+	    !dio_data->nofault_buffer)
 		return -EAGAIN;
 
 	/*
@@ -510,11 +517,13 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 	{
 		bool sync_read = dio_data->sync_direct_read;
 		bool sync_write = dio_data->sync_direct_write;
+		bool nofault_buffer = dio_data->nofault_buffer;
 		struct btrfs_bio *deferred_csum = dio_data->deferred_csum_bbio;
 
 		memset(dio_data, 0, sizeof(*dio_data));
 		dio_data->sync_direct_read = sync_read;
 		dio_data->sync_direct_write = sync_write;
+		dio_data->nofault_buffer = nofault_buffer;
 		dio_data->deferred_csum_bbio = deferred_csum;
 	}
 
@@ -1019,6 +1028,7 @@ static ssize_t btrfs_dio_read(struct kiocb *iocb, struct iov_iter *iter,
 {
 	struct btrfs_dio_data data = {
 		.sync_direct_read = is_sync_kiocb(iocb),
+		.nofault_buffer = !user_backed_iter(iter),
 	};
 
 	return iomap_dio_rw(iocb, iter, btrfs_dio_iomap_next, &btrfs_dio_ops,
