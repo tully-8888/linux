@@ -3739,6 +3739,99 @@ static void apple_sleep_test_engine_reset_power(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
 }
 
+struct apple_sleep_dispext_test_ctx {
+	struct apple_sleep *sleep;
+	void __iomem *pmc;
+	u32 request[3];
+	unsigned int waits;
+};
+
+/* A power word reaches its target at once. Keeps the PMC's request word as each wait saw it. */
+static int apple_sleep_test_disp_ps_settle(void __iomem *word, u32 mask, u32 want)
+{
+	struct apple_sleep_dispext_test_ctx *ctx = kunit_get_current_test()->priv;
+	u32 val = readl(word);
+
+	if (ctx->waits < ARRAY_SIZE(ctx->request))
+		ctx->request[ctx->waits] = readl(ctx->pmc + T6050_DISP_PMC_REQ);
+	ctx->waits++;
+	val = (val & ~PS_ACTUAL) | FIELD_PREP(PS_ACTUAL, FIELD_GET(PS_TARGET, val));
+	writel(val, word);
+	return (val & mask) == want ? 0 : -ETIMEDOUT;
+}
+
+/* One external display on or off: the request word after it */
+static u32 apple_sleep_test_dispext_power(struct kunit *test, unsigned int d, bool on)
+{
+	struct apple_sleep_dispext_test_ctx *ctx = test->priv;
+
+	ctx->waits = 0;
+	guard(mutex)(&t6050_disp_pmc_lock);
+	KUNIT_EXPECT_EQ(test, t6050_dispext_power_locked(ctx->sleep, ctx->pmc, d, on), 0);
+	KUNIT_EXPECT_EQ(test, ctx->waits, 3U);
+	return readl(ctx->pmc + T6050_DISP_PMC_REQ);
+}
+
+/* The external displays' PMC channel goes off with the last of them and on with the first. */
+static void apple_sleep_test_t6050_dispext_channel(struct kunit *test)
+{
+	const u32 on = T6050_PMC_CHANNEL_ON(T6050_DISP_PMC_EXT);
+	const u32 off = T6050_PMC_CHANNEL_OFF(T6050_DISP_PMC_EXT);
+	struct apple_sleep_dispext_test_ctx *ctx;
+	struct apple_sleep *s;
+	void __iomem *pmc, *word;
+	unsigned int d, j;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	pmc = (__force void __iomem *)kunit_kzalloc(test, T6050_DISP_PMC_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, pmc);
+	s->region = kunit_kzalloc(test, sizeof(*s->region), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region);
+	s->region->base[T6050_PS0] = (__force void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region->base[T6050_PS0]);
+	s->dev = kunit_device_register(test, "apple-sleep-dispext-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, s->dev);
+	s->soc = &t6050_sleep_soc;
+
+	ctx->sleep = s;
+	ctx->pmc = pmc;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, t6050_disp_ps_settle, apple_sleep_test_disp_ps_settle);
+
+	/* All four channels requested and answered, all four external displays on */
+	writel(0xf, pmc + T6050_DISP_PMC_REQ);
+	writel(T6050_PMC_CHANNELS_IDLE, pmc + T6050_DISP_PMC_ACK);
+	for (d = 1; d < s->soc->ndisp; d++)
+		for (j = 0; j < 3; j++)
+			writel(PS_TARGET | PS_ACTUAL, sleep_region_reg(s, s->soc->ps.disp[d][j]));
+
+	/* Kept while another one is on, given up with the last one before its words go off */
+	for (d = 1; d < s->soc->ndisp - 1; d++)
+		KUNIT_EXPECT_EQ(test, apple_sleep_test_dispext_power(test, d, false), 0xfU);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_dispext_power(test, d, false), (0xf & ~on) | off);
+	KUNIT_EXPECT_FALSE(test, ctx->request[0] & on);
+
+	/* Requested with the first one, after its words are on, and kept by the next */
+	KUNIT_EXPECT_TRUE(test, apple_sleep_test_dispext_power(test, 2, true) & on);
+	KUNIT_EXPECT_FALSE(test, ctx->request[2] & on);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_test_dispext_power(test, 1, true) & on);
+	KUNIT_EXPECT_TRUE(test, ctx->request[0] & on);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_test_dispext_power(test, 2, false) & on);
+
+	/* One word of another that isn't off keeps it too */
+	word = sleep_region_reg(s, s->soc->ps.disp[3][1]);
+	writel(FIELD_PREP(PS_ACTUAL, 4), word);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_test_dispext_power(test, 1, false) & on);
+
+	/* A PMC that never answers doesn't stop the display from going off */
+	writel(0, word);
+	writel(0, pmc + T6050_DISP_PMC_ACK);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_test_dispext_power(test, 1, false) & on);
+}
+
 static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
 {
 	struct apple_sleep_test_coproc_state *st;
@@ -4077,6 +4170,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8103_pmp_stopped),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_engine_reset_power),
+	KUNIT_CASE(apple_sleep_test_t6050_dispext_channel),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_eligibility),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_dvfs),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_cpm_boot),
