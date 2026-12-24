@@ -2778,9 +2778,9 @@ static irqreturn_t ane_h16_irq(int irq, void *data)
  */
 #define ANE_H16_PERF_IDLE_MS 100
 
-static int ane_h16_attach_perf(struct ane_h16_device *h)
+static int ane_h16_attach_perf(struct ane_h16_device *h, unsigned int index)
 {
-	struct device *pd = dev_pm_domain_attach_by_id(h->dev, 5);
+	struct device *pd = dev_pm_domain_attach_by_id(h->dev, index);
 
 	if (IS_ERR_OR_NULL(pd))
 		return pd ? PTR_ERR(pd) : -ENODEV;
@@ -2908,7 +2908,7 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 		h->power[h->powered++] = pd;
 	}
 	if (perf) {
-		ret = ane_h16_attach_perf(h);
+		ret = ane_h16_attach_perf(h, domains);
 		if (ret)
 			return ret;
 	}
