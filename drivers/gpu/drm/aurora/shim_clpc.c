@@ -27,6 +27,7 @@ struct aurora_clpc_ctx {
 	/* Serializes active transitions and effort writes, inside lock when both are held. */
 	spinlock_t state_lock;
 	atomic64_t poke_seq;
+	u64 idle_vote_seq; /* Last poke whose vote ended early, under lock. */
 	struct work_struct wake_work;
 	struct delayed_work idle_work;
 	atomic_t active;
@@ -102,7 +103,8 @@ static void aurora_clpc_wake_fn(struct work_struct *work)
 		if (ctx->pmgr_tracked && !ctx->pmgr_busy &&
 		    apple_pmgr_gpu_busy_get() == 0)
 			smp_store_release(&ctx->pmgr_busy, true);
-		if (ctx->gpu)
+		/* A late wake must not undo the gating worker's idle vote. */
+		if (ctx->gpu && ctx->idle_vote_seq != atomic64_read(&ctx->poke_seq))
 			apple_clpc_gpu_set_active(ctx->gpu, true);
 	}
 	mutex_unlock(&ctx->lock);
@@ -412,6 +414,29 @@ u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx)
 	default:
 		return AURORA_CLPC_PROFILE_BALANCED;
 	}
+}
+
+/*
+ * Report the GPU idle or active between two pokes, each of which reports it
+ * active. The idle work ends an active report as it ends the one of a poke.
+ */
+void aurora_shim_clpc_set_active(struct aurora_clpc_ctx *ctx, bool active)
+{
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return;
+
+	/* Serialize both edges with the idle clear and any queued wake. */
+	mutex_lock(&ctx->lock);
+	apple_clpc_gpu_set_active(ctx->gpu, active);
+	if (active) {
+		atomic64_inc(&ctx->poke_seq);
+		WRITE_ONCE(ctx->last_poke_jiffies, jiffies);
+		mod_delayed_work(system_dfl_wq, &ctx->idle_work,
+				 msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
+	} else {
+		ctx->idle_vote_seq = atomic64_read(&ctx->poke_seq);
+	}
+	mutex_unlock(&ctx->lock);
 }
 
 static struct device *aurora_macsmc_hwmon_lock(void)

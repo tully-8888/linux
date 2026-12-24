@@ -321,6 +321,7 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				  u64 seen_waits);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_set_active(struct aurora_clpc_ctx *ctx, bool active);
 u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);
 int aurora_shim_zone_temp(const char *name, int *temp);
 int aurora_shim_zone_passive(const char *name, int *temp);

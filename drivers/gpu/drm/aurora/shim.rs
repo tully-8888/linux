@@ -585,6 +585,7 @@ shim_nonnull!(
         ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
     );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
+    fn clpc_set_active => aurora_shim_clpc_set_active(ctx: *mut ClpcCtx, active: bool);
 );
 shim_nonnull!(
     fn work_queue => aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;

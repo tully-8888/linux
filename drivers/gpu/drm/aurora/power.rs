@@ -982,6 +982,7 @@ pub(crate) struct IdlePower {
     compute_waits: u64,
     compute_waited_at: Option<u64>,
     end_now: bool,
+    vote_dropped: bool,
 }
 
 impl IdlePower {
@@ -995,6 +996,7 @@ impl IdlePower {
             compute_waits: 0,
             compute_waited_at: None,
             end_now: false,
+            vote_dropped: false,
         }
     }
 
@@ -1005,8 +1007,9 @@ impl IdlePower {
         self.share = permille;
     }
 
-    /// Record a kick at `now`. The first one after a drain starts a burst.
-    pub(crate) fn note_kick(&mut self, now: u64) {
+    /// Record a kick at `now`. The first one after a drain starts a burst. Returns whether the
+    /// host performance controller has to hear of GPU work again, see [`Self::note_release`].
+    pub(crate) fn note_kick(&mut self, now: u64) -> bool {
         self.end_now = false;
         self.burst_start.get_or_insert(now);
         if let Some(at) = self.drained_at.take() {
@@ -1016,6 +1019,7 @@ impl IdlePower {
                 0
             };
         }
+        core::mem::take(&mut self.vote_dropped)
     }
 
     /// Record that the GPU ran out of work at `now`, and return whether to end the gating hold
@@ -1042,5 +1046,13 @@ impl IdlePower {
     /// Whether the last drain ended the hold and no kick followed it.
     pub(crate) fn end_now(&self) -> bool {
         self.end_now
+    }
+
+    /// Record that an idle GPU lost its gating hold, and return whether its vote with the host
+    /// performance controller ends too. Without a busy share the vote holds memory and fabric at
+    /// their highest level. With one it follows the share.
+    pub(crate) fn note_release(&mut self) -> bool {
+        self.vote_dropped = self.share.is_none();
+        self.vote_dropped
     }
 }

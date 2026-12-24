@@ -20605,6 +20605,28 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_clpc_vote() {
+        const MS: u64 = 1_000_000;
+        let mut p = power::IdlePower::new();
+
+        /* Without a busy share the vote is for the highest level and ends with the hold, once. */
+        eqs!(p.note_kick(0) => false, p.note_drain(MS, 0) => true, p.note_release() => true);
+        eqs!(p.note_kick(200 * MS) => true, p.note_kick(201 * MS) => false);
+
+        /* A burst that keeps the hold for longer keeps the vote as long. */
+        eqs!(p.note_drain(240 * MS, 0) => false, p.note_release() => true);
+        eqs!(p.note_kick(300 * MS) => true, p.note_drain(301 * MS, 0) => true);
+
+        /* With a share the vote follows the share. */
+        for share in [0, 100, 1000] {
+            p.note_share(Some(share));
+            eqs!(p.note_release() => false, p.note_kick(400 * MS) => false);
+        }
+        p.note_share(None);
+        eqs!(p.note_release() => true);
+    }
+
+    #[test]
     fn test_idle_fl_slot_state_machine() {
         use fw::{IdleFlClaim, IdleFlEntry, IdleFlSlot, IdleFlTable};
         let (j813, j704) = (
