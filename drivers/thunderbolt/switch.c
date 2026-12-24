@@ -18,6 +18,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/string_helpers.h>
+#include <linux/suspend.h>
 
 #include "tb.h"
 
@@ -3797,9 +3798,14 @@ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
 
 	/*
 	 * Actually only needed for Titan Ridge but for simplicity can be
-	 * done for USB4 device too as CLx is re-enabled at resume.
+	 * done for USB4 device too as CLx is re-enabled at resume. Routers
+	 * that stay awake through suspend-to-idle keep it: their link stays
+	 * up and has nothing to carry until then. In a deeper sleep the
+	 * platform may take the link down.
 	 */
-	tb_switch_clx_disable(sw);
+	if (runtime || !pm_suspend_no_platform() ||
+	    !(sw->tb->nhi->quirks & QUIRK_NO_SYSTEM_SLEEP))
+		tb_switch_clx_disable(sw);
 
 	err = tb_plug_events_active(sw, false);
 	if (err)
