@@ -615,6 +615,20 @@ static void isp_test_t6050_60fps(struct kunit *test)
 				    60U, "config %u", presets[i].index);
 }
 
+/* Desk View, without the tile GDC commands that stop T6041 and T8142. */
+static void isp_test_t6050_desk_view(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t6050;
+	KUNIT_ASSERT_TRUE(test, apple_isp_init_desk_view(isp));
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.index, 6U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.x, 1920U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.y, 1440U);
+	KUNIT_EXPECT_FALSE(test, isp->hw->tile_gdc);
+}
+
 /*
  * T8132's PMP clock and bandwidth scratch registers must match the established
  * 64-bit MMIO addresses and lie inside the J604/J713 ISP DART DAPF windows
@@ -682,6 +696,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),
 	KUNIT_CASE(isp_test_t6050_60fps),
+	KUNIT_CASE(isp_test_t6050_desk_view),
 	KUNIT_CASE(isp_test_t8132_pmp_scratch),
 	{}
 };
