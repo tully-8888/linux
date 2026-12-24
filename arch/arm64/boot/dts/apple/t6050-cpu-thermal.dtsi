@@ -100,11 +100,58 @@
 					hysteresis = <20000>;
 					type = "passive";
 				};
+
+				soc_die_backstop: soc-die-backstop {
+					/* The SMC's own hot limit is 110 degrees. */
+					temperature = <103000>;
+					hysteresis = <20000>;
+					type = "passive";
+				};
 			};
 
 			cooling-maps {
+				/*
+				 * Under a load on every core the last few
+				 * hundred MHz of the P cluster cost far more
+				 * power per unit of work than the M clusters'
+				 * middle states. So stop the M clusters at
+				 * cooling state 5 (3876 MHz) and let the P
+				 * cluster go on alone, to state 13 (3180 MHz).
+				 * If that does not hold the die, the second
+				 * trip lowers all three without a limit.
+				 */
 				map0 {
 					trip = <&soc_die_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT 5>,
+						 <&cpu1 THERMAL_NO_LIMIT 5>,
+						 <&cpu2 THERMAL_NO_LIMIT 5>,
+						 <&cpu3 THERMAL_NO_LIMIT 5>,
+						 <&cpu4 THERMAL_NO_LIMIT 5>,
+						 <&cpu5 THERMAL_NO_LIMIT 5>;
+				};
+
+				map1 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu6 THERMAL_NO_LIMIT 5>,
+						 <&cpu7 THERMAL_NO_LIMIT 5>,
+						 <&cpu8 THERMAL_NO_LIMIT 5>,
+						 <&cpu9 THERMAL_NO_LIMIT 5>,
+						 <&cpu10 THERMAL_NO_LIMIT 5>,
+						 <&cpu11 THERMAL_NO_LIMIT 5>;
+				};
+
+				map2 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu12 THERMAL_NO_LIMIT 13>,
+						 <&cpu13 THERMAL_NO_LIMIT 13>,
+						 <&cpu14 THERMAL_NO_LIMIT 13>,
+						 <&cpu15 THERMAL_NO_LIMIT 13>,
+						 <&cpu16 THERMAL_NO_LIMIT 13>,
+						 <&cpu17 THERMAL_NO_LIMIT 13>;
+				};
+
+				map3 {
+					trip = <&soc_die_backstop>;
 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
@@ -113,8 +160,8 @@
 						 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 
-				map1 {
-					trip = <&soc_die_passive>;
+				map4 {
+					trip = <&soc_die_backstop>;
 					cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						 <&cpu8 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
@@ -123,8 +170,8 @@
 						 <&cpu11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 
-				map2 {
-					trip = <&soc_die_passive>;
+				map5 {
+					trip = <&soc_die_backstop>;
 					cooling-device = <&cpu12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						 <&cpu13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						 <&cpu14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
