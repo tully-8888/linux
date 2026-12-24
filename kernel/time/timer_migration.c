@@ -532,10 +532,9 @@ static bool tmigr_check_lonely(struct tmigr_group *group)
  * @firstexp:		Contains the first event expiry information when
  *			hierarchy is completely idle.  When CPU itself was the
  *			last going idle, information makes sure, that CPU will
- *			be back in time. When using this value in the remote
- *			expiry case, firstexp is stored in the per CPU tmigr_cpu
- *			struct of CPU which expires remote timers. It is updated
- *			in top level group only. Be aware, there could occur a
+ *			be back in time. It is updated in top level group only
+ *			and not used in the remote expiry case, see
+ *			tmigr_idle_wakeup(). Be aware, there could occur a
  *			new top level of the hierarchy between the 'top level
  *			call' in tmigr_update_events() and the check for the
  *			parent group in walk_groups(). Then @firstexp might
@@ -664,6 +663,30 @@ static u64 tmigr_next_groupevt_expires(struct tmigr_group *group)
 		return KTIME_MAX;
 	else
 		return evt->nextevt.expires;
+}
+
+/*
+ * Returns the expiry of the first event which the idle @tmc has to handle. This
+ * is the first event of the top level group when the hierarchy is completely
+ * idle. Otherwise it is KTIME_MAX, because the active CPUs also handle the
+ * events of the groups which are idle.
+ */
+static u64 tmigr_idle_wakeup(struct tmigr_cpu *tmc)
+{
+	struct tmigr_group *group = tmc->tmgroup, *parent;
+	u64 firstexp = KTIME_MAX;
+
+	lockdep_assert_held(&tmc->lock);
+
+	while ((parent = READ_ONCE(group->parent)))
+		group = parent;
+
+	raw_spin_lock(&group->lock);
+	if (tmigr_check_idle(group))
+		firstexp = tmigr_next_groupevt_expires(group);
+	raw_spin_unlock(&group->lock);
+
+	return firstexp;
 }
 
 static bool tmigr_active_up(struct tmigr_group *group,
@@ -886,7 +909,7 @@ check_toplvl:
 		 * Nothing to do when update was done during remote timer
 		 * handling. First timer in top level group which needs to be
 		 * handled when top level group is not active, is calculated
-		 * directly in tmigr_handle_remote_up().
+		 * afterwards in tmigr_idle_wakeup().
 		 */
 		if (remote)
 			goto unlock;
@@ -1096,13 +1119,6 @@ again:
 		goto again;
 	}
 
-	/*
-	 * Keep track of the expiry of the first event that needs to be handled
-	 * (group->next_expiry was updated by tmigr_next_expired_groupevt(),
-	 * next was set by tmigr_handle_remote_cpu()).
-	 */
-	data->firstexp = group->next_expiry;
-
 	raw_spin_unlock_irq(&group->lock);
 
 	return false;
@@ -1122,7 +1138,6 @@ void tmigr_handle_remote(void)
 		return;
 
 	data.childmask = tmc->groupmask;
-	data.firstexp = KTIME_MAX;
 
 	/*
 	 * NOTE: This is a doubled check because the migrator test will be done
@@ -1152,7 +1167,7 @@ void tmigr_handle_remote(void)
 	__walk_groups(&tmigr_handle_remote_up, &data, tmc);
 
 	raw_spin_lock_irq(&tmc->lock);
-	WRITE_ONCE(tmc->wakeup, data.firstexp);
+	WRITE_ONCE(tmc->wakeup, tmc->idle ? tmigr_idle_wakeup(tmc) : KTIME_MAX);
 	raw_spin_unlock_irq(&tmc->lock);
 }
 
