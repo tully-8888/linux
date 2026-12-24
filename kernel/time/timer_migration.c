@@ -94,6 +94,12 @@
  * arms itself and becomes the waker only when the current waker is not armed
  * or when it is armed for a later event.
  *
+ * CPUs with a lower capacity are preferred on asymmetric systems, because it is
+ * cheaper to wake them up. They take over the role even if the current waker is
+ * armed in time. The previous waker wakes up once more and does not arm itself
+ * again. They also keep the role when a larger CPU has to wake up for an earlier
+ * event. The larger CPU is then armed for this event only.
+ *
  * The waker is armed as long as its tmigr_cpu::wakeup is not KTIME_MAX. Only the
  * waker itself disarms it:
  *
@@ -702,27 +708,36 @@ static struct tmigr_cpu *tmigr_armed_waker(struct tmigr_group *group,
 	return waker;
 }
 
+static unsigned long tmigr_cpu_capacity(struct tmigr_cpu *tmc)
+{
+	return arch_scale_cpu_capacity(tmc->cpuevt.cpu);
+}
+
 /*
  * Returns true, when the waker wakes up not later than @expires, so @tmc does
- * not have to be armed for it.
+ * not have to be armed for it. A @tmc with a lower capacity takes over anyway.
  */
 static bool tmigr_waker_in_time(struct tmigr_group *group, struct tmigr_cpu *tmc,
 				u64 expires)
 {
-	return tmigr_armed_waker(group, tmc) &&
-	       READ_ONCE(group->waker_expires) <= expires;
+	struct tmigr_cpu *waker = tmigr_armed_waker(group, tmc);
+
+	return waker && READ_ONCE(group->waker_expires) <= expires &&
+	       tmigr_cpu_capacity(waker) <= tmigr_cpu_capacity(tmc);
 }
 
 /*
  * Returns the expiry for which @tmc has to be armed while the top level @group
  * is idle. This is KTIME_MAX when there is no event or when the waker is armed
- * in time. Otherwise @tmc becomes the waker and the caller has to store the
- * returned value in tmigr_cpu::wakeup before it drops @tmc->lock. The other CPUs
- * ignore the waker as long as tmigr_cpu::wakeup is KTIME_MAX.
+ * in time. Otherwise @tmc becomes the waker, unless the waker has a lower
+ * capacity, and the caller has to store the returned value in tmigr_cpu::wakeup
+ * before it drops @tmc->lock. The other CPUs ignore the waker as long as
+ * tmigr_cpu::wakeup is KTIME_MAX.
  */
 static u64 tmigr_update_waker(struct tmigr_group *group, struct tmigr_cpu *tmc)
 {
 	u64 firstexp = tmigr_next_groupevt_expires(group);
+	struct tmigr_cpu *waker;
 
 	lockdep_assert_held(&tmc->lock);
 
@@ -735,8 +750,11 @@ static u64 tmigr_update_waker(struct tmigr_group *group, struct tmigr_cpu *tmc)
 	if (tmigr_waker_in_time(group, tmc, firstexp))
 		return KTIME_MAX;
 
-	WRITE_ONCE(group->waker, tmc);
-	WRITE_ONCE(group->waker_expires, firstexp);
+	waker = tmigr_armed_waker(group, tmc);
+	if (!waker || tmigr_cpu_capacity(waker) >= tmigr_cpu_capacity(tmc)) {
+		WRITE_ONCE(group->waker, tmc);
+		WRITE_ONCE(group->waker_expires, firstexp);
+	}
 
 	return firstexp;
 }
