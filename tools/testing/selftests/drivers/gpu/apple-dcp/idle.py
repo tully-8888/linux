@@ -224,16 +224,21 @@ static void awake(void){
         check(s[1].enter(dev,&apple_idle_driver,1)==1);
         check(apple_wait_ns==shrink[i]&&(wfes>n)==(shrink[i]>0)&&wfi==i+7&&park_exit==i+7);awake_done();
     }
-    /* An interrupt, or work from another CPU, ends it: back to the idle loop without the WFI. */
+    /*
+     * An interrupt, or work from another CPU, ends it: back to the idle loop without the WFI.
+     * The core was never gated, so that counts as index 0, and no time limit ended it.
+     */
     for(int i=0;i<2;i++){
         reset("apple,t6050");apple_cpuidle_probe(&pdev);apple_park_ops=&mock_park_ops;
         if(i)resched_at=3;else irq_at=3;
-        check(s[1].enter(dev,&apple_idle_driver,1)==1);
+        dev->poll_time_limit=true;
+        check(s[1].enter(dev,&apple_idle_driver,1)==0&&!dev->poll_time_limit);
         check(wfes==3&&wfi==0&&park_enter==0);awake_done();
     }
     /* Work that was there before the wait. */
     reset("apple,t6050");apple_cpuidle_probe(&pdev);thread.flags=_TIF_NEED_RESCHED;
-    check(s[1].enter(dev,&apple_idle_driver,1)==1&&wfes==0&&wfi==0);awake_done();
+    dev->poll_time_limit=true;
+    check(s[1].enter(dev,&apple_idle_driver,1)==0&&!dev->poll_time_limit&&wfes==0&&wfi==0);awake_done();
     /* Index 0 only waits, and tells the governor whether the time limit ended it. The core leaves RCU for it. */
     reset("apple,t6050");apple_cpuidle_probe(&pdev);wfe_rcu=0;poll_ns=7000;
     check(s[0].enter(dev,&apple_idle_driver,0)==0&&wfes>0&&wfi==0&&dev->poll_time_limit);awake_done();
