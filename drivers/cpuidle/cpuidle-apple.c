@@ -13,6 +13,7 @@
 #include <linux/log2.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/percpu.h>
 #include <linux/platform_device.h>
@@ -100,6 +101,15 @@ static __cpuidle int apple_enter_wfi_rcu(struct cpuidle_device *dev,
 #define APPLE_WAIT_MAX_NS	(100 * NSEC_PER_USEC)
 
 static DEFINE_PER_CPU(u64, apple_wait_ns);
+
+/*
+ * Off at boot, idle CPUs have the two WFI states from before the wait. Turned
+ * off later, only the wait before the WFI ends: the states are set at boot.
+ */
+static bool wait_awake = true;
+module_param(wait_awake, bool, 0644);
+MODULE_PARM_DESC(wait_awake,
+		 "M4 and later: wait awake for up to 100 us before power-gating a core (default: on)");
 
 /*
  * Timer events that end each WFE of such a wait, in the form CNTKCTL_EL1 takes
@@ -216,7 +226,7 @@ static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
 	void *cookie = NULL;
 
 	/* The core was never gated, so count this as the state that waits. */
-	if (apple_wait_first(dev)) {
+	if (READ_ONCE(wait_awake) && apple_wait_first(dev)) {
 		dev->poll_time_limit = false;
 		return STATE_WFI;
 	}
@@ -401,17 +411,19 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 		*state = *wait;
 		state->enter = apple_enter_wfi_park;
 		state->enter_s2idle = apple_enter_wfi_rcu;
-		state->exit_latency = 3;
-		state->target_residency = 5;
-		strscpy(state->desc, "CPU power-gated");
 		state->flags = CPUIDLE_FLAG_RCU_IDLE;
+		if (wait_awake) {
+			state->exit_latency = 3;
+			state->target_residency = 5;
+			strscpy(state->desc, "CPU power-gated");
 
-		wait->enter = apple_enter_wfe;
-		wait->exit_latency = 0;
-		wait->target_residency = 0;
-		strscpy(wait->name, "WFE");
-		strscpy(wait->desc, "CPU waits awake");
-		wait->flags = CPUIDLE_FLAG_POLLING;
+			wait->enter = apple_enter_wfe;
+			wait->exit_latency = 0;
+			wait->target_residency = 0;
+			strscpy(wait->name, "WFE");
+			strscpy(wait->desc, "CPU waits awake");
+			wait->flags = CPUIDLE_FLAG_POLLING;
+		}
 	}
 
 	return cpuidle_register(&apple_idle_driver, NULL);
