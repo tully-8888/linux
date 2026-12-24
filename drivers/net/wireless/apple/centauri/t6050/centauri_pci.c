@@ -1331,10 +1331,11 @@ void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why)
 }
 
 /*
- * Bluetooth's transport saw Beta's firmware leave execution state 2. Beta's
- * registers belong to its driver, which has already checked again 2 s later,
- * so the fault worker runs now and counts the report as a stall: the same
- * warm reset and the same limit of 3 restarts in 30 min as a Wi-Fi fault.
+ * Bluetooth's transport saw Beta's firmware leave execution state 2 or stop
+ * answering commands. Beta's registers belong to its driver, which made sure
+ * of it before the report, so the fault worker runs now and counts it as a
+ * stall: the same warm reset and the same limit of 3 restarts in 30 min as a
+ * Wi-Fi fault.
  */
 void apple_centauri_beta_fault(struct pci_dev *fn, const char *why)
 {

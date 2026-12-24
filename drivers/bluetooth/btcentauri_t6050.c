@@ -84,9 +84,11 @@ struct cen_bt {
 	dma_addr_t dma;
 	struct mutex lock;
 	struct work_struct io_work;
-	/* Beta's firmware left execution state 2; the N1 restart is reported once. */
+	/* Beta's firmware stopped or hangs; the N1 restart is requested once. */
 	struct delayed_work fault_work;
 	bool faulted;
+	/* HCI command timeouts since the last frame from Beta */
+	unsigned int cmd_timeouts;
 	unsigned int irq_count;
 	bool irq_vectors;
 	struct sk_buff_head txq;
@@ -409,6 +411,9 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost)
 		tail = cen_tail(bt, spec->id);
 		if (tail >= spec->slots)
 			return -EPROTO;
+		/* Count progress against the same tail we drain. */
+		if (state->head != tail)
+			bt->cmd_timeouts = 0;
 		while (state->head != tail && budget--) {
 			u8 *descriptor = bt->arena + state->offset +
 					 state->head * (16 + spec->footer);
@@ -813,6 +818,16 @@ static void cen_rx_consume(struct cen_bt *bt)
 	cen_post(bt, 7, bt->rx_post);
 }
 
+/* A stopped firmware never comes back by itself. */
+static void cen_request_restart(struct cen_bt *bt, unsigned long delay)
+{
+	lockdep_assert_held(&bt->lock);
+	if (bt->quiescing || bt->faulted)
+		return;
+	bt->faulted = true;
+	queue_delayed_work(system_freezable_wq, &bt->fault_work, delay);
+}
+
 static void cen_io_work(struct work_struct *work)
 {
 	struct cen_bt *bt = container_of(work, struct cen_bt, io_work);
@@ -839,6 +854,8 @@ static void cen_io_work(struct work_struct *work)
 		tail = cen_tail(bt, 10);
 		if (tail >= CEN_LE_SLOTS)
 			goto protocol_error;
+		if (bt->le_rx_head != tail)
+			bt->cmd_timeouts = 0;
 		while (bt->le_rx_head != tail && budget--) {
 			dma_rmb();
 			descriptor = bt->arena + CEN_LE_RX +
@@ -862,6 +879,8 @@ static void cen_io_work(struct work_struct *work)
 	tail = cen_tail(bt, 7);
 	if (tail >= CEN_RX_SLOTS)
 		goto protocol_error;
+	if (bt->rx_head != tail)
+		bt->cmd_timeouts = 0;
 	while (bt->rx_head != tail && budget--) {
 		dma_rmb();
 		descriptor = bt->arena + CEN_RX + bt->rx_head * CEN_STRIDE;
@@ -984,13 +1003,10 @@ protocol_error:
 	/*
 	 * Act on the exec value that stopped the transport, not a later read.
 	 * ipc != 2 alone means the host gave up IPC ownership, which teardown
-	 * handles. A firmware that left execution state 2 never comes back by
-	 * itself, so check again and have the N1 restarted.
+	 * handles.
 	 */
-	if (exec != 2 && !bt->quiescing && !bt->faulted) {
-		bt->faulted = true;
-		queue_delayed_work(system_freezable_wq, &bt->fault_work, 2 * HZ);
-	}
+	if (exec != 2)
+		cen_request_restart(bt, 2 * HZ);
 unlock:
 	mutex_unlock(&bt->lock);
 }
@@ -1020,7 +1036,7 @@ static void cen_fault_work(struct work_struct *work)
 	registered = bt->hci_registered;
 	mutex_unlock(&bt->lock);
 	dev_err(&bt->pdev->dev,
-		"Beta transport stopped 2 s ago; requesting an N1 restart\n");
+		"Beta transport stopped; requesting an N1 restart\n");
 	if (registered)
 		hci_reset_dev(bt->hdev);
 	apple_centauri_beta_fault(bt->pdev, "Bluetooth transport stopped");
@@ -1119,8 +1135,20 @@ static void cen_hci_reset(struct hci_dev *hdev)
 			   "HCI command timeout while transport unavailable (running=%u paused=%u)",
 			   bt->running, paused);
 	}
-	if (bt->running && !paused)
-		schedule_work(&bt->io_work);
+	if (bt->running && !paused) {
+		/*
+		 * A hung firmware can leave exec at 2. A single command may go
+		 * unanswered, but two in a row with no frame from Beta in
+		 * between mean that it no longer runs its HCI.
+		 */
+		bt->cmd_timeouts = cen_rx_pending(bt) ? 0 : bt->cmd_timeouts + 1;
+		if (bt->cmd_timeouts > 1) {
+			bt->running = false;
+			cen_request_restart(bt, 0);
+		} else {
+			schedule_work(&bt->io_work);
+		}
+	}
 	mutex_unlock(&bt->lock);
 }
 
