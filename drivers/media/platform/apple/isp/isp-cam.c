@@ -661,25 +661,42 @@ static const struct isp_preset isp_wide_fast_source = {
 	.max_rate = 0x3c08,
 };
 
-static bool isp_cut_fast(struct apple_isp *isp, struct coord dim,
+/*
+ * Each size keeps at 60 fps the view of its own preset, as far as the crop
+ * above reaches: the boards frame the camera differently. The configs that the
+ * presets use are centred like config 7, and a binned one covers the same
+ * columns with fewer pixels.
+ */
+static bool isp_cut_fast(struct apple_isp *isp, const struct isp_preset *preset,
 			 struct isp_preset *fast)
 {
+	const struct coord dim = preset->output_dim;
+	const struct coord wide = isp_wide_fast_source.crop_size;
+	struct isp_preset source = isp_wide_fast_source;
+	u32 binning;
+
 	if (!READ_ONCE(fps60) || !isp->hw->fps60 ||
 	    dim.x * dim.y > 1920 * 1080 ||
 	    (dim.x == isp_desk_source.output_dim.x &&
 	     dim.y == isp_desk_source.output_dim.y))
 		return false;
-	if (!isp_size_from_crop(&isp_wide_fast_source, dim, fast))
+	if (!preset->input_dim.x || preset->input_dim.x > source.input_dim.x)
 		return false;
-	fast->max_rate = isp_wide_fast_source.max_rate;
-	return true;
+
+	binning = source.input_dim.x / preset->input_dim.x;
+	source.crop_size.x = min(preset->crop_size.x, wide.x / binning) * binning;
+	source.crop_size.y = min(preset->crop_size.y, wide.y / binning) * binning;
+	source.crop_offset.x += round_down((wide.x - source.crop_size.x) / 2, 2);
+	source.crop_offset.y += round_down((wide.y - source.crop_size.y) / 2, 2);
+	return isp_size_from_crop(&source, dim, fast);
 }
 
-unsigned int apple_isp_fast_rate(struct apple_isp *isp, struct coord dim)
+unsigned int apple_isp_fast_rate(struct apple_isp *isp,
+				 const struct isp_preset *preset)
 {
 	struct isp_preset fast;
 
-	return isp_cut_fast(isp, dim, &fast) ? ISP_FRAME_RATE_FAST : 0;
+	return isp_cut_fast(isp, preset, &fast) ? ISP_FRAME_RATE_FAST : 0;
 }
 
 static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
@@ -1910,7 +1927,7 @@ select_config:
 		active = *fmt->preset;
 	} else if (!isp_stream_is_desk(isp) &&
 		   isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
-		   isp_cut_fast(isp, fmt->preset->output_dim, &active)) {
+		   isp_cut_fast(isp, fmt->preset, &active)) {
 		mlvnr_ok = false;
 	} else {
 		if (!isp_stream_is_desk(isp) &&

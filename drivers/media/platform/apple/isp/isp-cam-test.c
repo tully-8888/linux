@@ -2166,6 +2166,11 @@ static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
 		.meta_size = ISP_META_SIZE_T8140,
 		.fps60 = true,
 	};
+	static const struct isp_preset full = {
+		.index = 6, .input_dim = { 3040, 5760 },
+		.crop_offset = { 176, 684 }, .crop_size = { 2688, 1512 },
+		.output_dim = { 1920, 1080 },
+	};
 	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
 	struct isp_test_nv12_trace *trace;
 	struct isp_preset fast;
@@ -2179,7 +2184,7 @@ static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
 	test->priv = trace;
 
 	/* 60 fps uses the same undistorted 2688x1512 crop as config 6 1080p. */
-	KUNIT_ASSERT_TRUE(test, isp_cut_fast(isp, (struct coord){ 1920, 1080 }, &fast));
+	KUNIT_ASSERT_TRUE(test, isp_cut_fast(isp, &full, &fast));
 	KUNIT_EXPECT_EQ(test, fast.index, 7U);
 	KUNIT_EXPECT_EQ(test, fast.crop_offset.x, 176U);
 	KUNIT_EXPECT_EQ(test, fast.crop_offset.y, 684U);
@@ -2196,6 +2201,99 @@ static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
 	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
 	KUNIT_ASSERT_GE(test, i, 0);
 	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+}
+
+/*
+ * The view of a size does not change with the frame rate: its crop of config 7
+ * covers the columns and rows its own preset covers, up to 2688x1512 of them.
+ */
+static void isp_test_fast_60fps_view(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.fps60 = true,
+	};
+	static const struct {
+		const char *name;
+		struct isp_preset preset;
+		struct coord crop_offset, crop_size;
+	} views[] = {
+		/* isp-imx958.dtsi: the first of two stacked full frames */
+		{ "config 6, 1920x1080",
+		  { .index = 6, .input_dim = { 3040, 5760 },
+		    .crop_offset = { 176, 684 }, .crop_size = { 2688, 1512 },
+		    .output_dim = { 1920, 1080 } },
+		  { 176, 684 }, { 2688, 1512 } },
+		{ "config 6, 640x480",
+		  { .index = 6, .input_dim = { 3040, 5760 },
+		    .crop_offset = { 176, 432 }, .crop_size = { 2688, 2016 },
+		    .output_dim = { 640, 480 } },
+		  { 512, 684 }, { 2016, 1512 } },
+		{ "config 6, 960x1280",
+		  { .index = 6, .input_dim = { 3040, 5760 },
+		    .crop_offset = { 512, 96 }, .crop_size = { 2016, 2688 },
+		    .output_dim = { 960, 1280 } },
+		  { 952, 684 }, { 1134, 1512 } },
+		/* J813: the frame binned 2x2, and a size derived from its 4:3 crop */
+		{ "J813, 1920x1080",
+		  { .index = 8, .input_dim = { 1520, 1440 },
+		    .crop_offset = { 88, 342 }, .crop_size = { 1344, 756 },
+		    .output_dim = { 1920, 1080 } },
+		  { 176, 684 }, { 2688, 1512 } },
+		{ "J813, 640x480",
+		  { .index = 8, .input_dim = { 1520, 1440 },
+		    .crop_offset = { 168, 276 }, .crop_size = { 1184, 888 },
+		    .output_dim = { 640, 480 } },
+		  { 512, 684 }, { 2016, 1512 } },
+		/* J714s: a narrower crop of the binned frame */
+		{ "J714s, 1920x1080",
+		  { .index = 8, .input_dim = { 1520, 1440 },
+		    .crop_offset = { 254, 434 }, .crop_size = { 1012, 570 },
+		    .output_dim = { 1920, 1080 } },
+		  { 512, 872 }, { 2016, 1134 } },
+		{ "J714s, 1280x960",
+		  { .index = 8, .input_dim = { 1520, 1440 },
+		    .crop_offset = { 254, 340 }, .crop_size = { 1012, 760 },
+		    .output_dim = { 1280, 960 } },
+		  { 512, 684 }, { 2016, 1512 } },
+		/* t6050-isp.dtsi: the centre 1920x1080 of the frame */
+		{ "config 5, 1920x1080",
+		  { .index = 5, .input_dim = { 1920, 2160 },
+		    .crop_size = { 1920, 1080 }, .output_dim = { 1920, 1080 } },
+		  { 560, 900 }, { 1920, 1080 } },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_preset preset = views[0].preset, fast;
+
+	isp->hw = &hw;
+	for (unsigned int i = 0; i < ARRAY_SIZE(views); i++) {
+		const char *name = views[i].name;
+
+		KUNIT_ASSERT_TRUE_MSG(test, isp_cut_fast(isp, &views[i].preset, &fast),
+				      "%s", name);
+		KUNIT_EXPECT_EQ_MSG(test, fast.index, 7U, "%s", name);
+		KUNIT_EXPECT_EQ_MSG(test, fast.max_rate, 0x3c08, "%s", name);
+		KUNIT_EXPECT_EQ_MSG(test, fast.crop_offset.x, views[i].crop_offset.x,
+				    "%s", name);
+		KUNIT_EXPECT_EQ_MSG(test, fast.crop_offset.y, views[i].crop_offset.y,
+				    "%s", name);
+		KUNIT_EXPECT_EQ_MSG(test, fast.crop_size.x, views[i].crop_size.x,
+				    "%s", name);
+		KUNIT_EXPECT_EQ_MSG(test, fast.crop_size.y, views[i].crop_size.y,
+				    "%s", name);
+		KUNIT_EXPECT_EQ_MSG(test, apple_isp_fast_rate(isp, &views[i].preset),
+				    60U, "%s", name);
+	}
+
+	/* No 60 fps from a crop it would enlarge, or from an unknown frame. */
+	preset.crop_size = (struct coord){ 1280, 720 };
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, &preset), 0U);
+	preset = views[0].preset;
+	preset.input_dim.x = 0;
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, &preset), 0U);
+	preset.input_dim.x = 3042;
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, &preset), 0U);
 }
 
 static struct kunit_case isp_cam_test_cases[] = {
@@ -2243,6 +2341,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_desk_view_preset),
 	KUNIT_CASE(isp_test_desk_view_commands),
 	KUNIT_CASE(isp_test_fast_60fps_crop_and_mlvnr),
+	KUNIT_CASE(isp_test_fast_60fps_view),
 	{}
 };
 
