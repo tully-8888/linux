@@ -24,6 +24,7 @@
 #include <net/sock.h>
 #include "centauri.h"
 #include "centauri_awdl.h"
+#include "centauri_channel.h"
 #include "centauri_eht.h"
 
 #define CR_BASE 0x100000
@@ -1514,63 +1515,6 @@ static void disconnect_reason_decode(const u8 *packet, size_t size,
 	}
 }
 
-static bool link_channel_decode(struct wiphy *wiphy, u8 center_chan,
-				u8 band_flags, u8 bw_primary,
-				struct cfg80211_chan_def *chandef)
-{
-	static const s8 primary_offset[15] = {
-		0,
-		2, -2,
-		6, 2, -2, -6,
-		14, 10, 6, 2, -2, -6, -10, -14,
-	};
-	enum nl80211_chan_width width;
-	enum nl80211_band band;
-	int primary, primary_freq, center_freq;
-	struct ieee80211_channel *chan;
-
-	if (!center_chan || bw_primary >= ARRAY_SIZE(primary_offset))
-		return false;
-	switch (band_flags & 3) {
-	case 0:
-		band = NL80211_BAND_2GHZ;
-		break;
-	case 1:
-		band = NL80211_BAND_5GHZ;
-		break;
-	case 2:
-		band = NL80211_BAND_6GHZ;
-		break;
-	default:
-		return false;
-	}
-	if (bw_primary == 0)
-		width = NL80211_CHAN_WIDTH_20;
-	else if (bw_primary <= 2)
-		width = NL80211_CHAN_WIDTH_40;
-	else if (bw_primary <= 6)
-		width = NL80211_CHAN_WIDTH_80;
-	else
-		width = NL80211_CHAN_WIDTH_160;
-
-	primary = (int)center_chan + primary_offset[bw_primary];
-	if (primary <= 0 || primary > 255)
-		return false;
-	primary_freq = ieee80211_channel_to_frequency(primary, band);
-	center_freq = ieee80211_channel_to_frequency(center_chan, band);
-	if (!primary_freq || !center_freq)
-		return false;
-	chan = ieee80211_get_channel(wiphy, primary_freq);
-	if (!chan)
-		return false;
-
-	memset(chandef, 0, sizeof(*chandef));
-	chandef->chan = chan;
-	chandef->width = width;
-	chandef->center_freq1 = center_freq;
-	return cfg80211_chandef_valid(chandef);
-}
-
 static void record_link_status_reply(struct centauri_wifi *wifi,
 				     const u8 *packet, u16 size)
 {
@@ -1598,9 +1542,9 @@ static void record_link_status_reply(struct centauri_wifi *wifi,
 				wifi->station_signal_valid = true;
 			}
 			wifi->station_chandef_valid =
-				link_channel_decode(wifi->wiphy, value[16],
-						    value[17], value[18],
-						    &wifi->station_chandef);
+				centauri_link_channel(wifi->wiphy, value[16],
+						      value[17], value[18],
+						      &wifi->station_chandef);
 			if (wifi->station_chandef_valid)
 				wifi->station_bw_primary = value[18];
 		}

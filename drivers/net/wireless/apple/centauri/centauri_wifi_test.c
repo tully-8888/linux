@@ -1238,6 +1238,87 @@ static void centauri_link_poll_delay_test(struct kunit *test)
 			LINK_MSI_WATCHDOG_INTERVAL);
 }
 
+/* Each width code gives the primary channel's place in its block, from the top. */
+static void centauri_link_channel_test(struct kunit *test)
+{
+	static const struct {
+		u8 center, primary;
+		enum nl80211_chan_width width;
+	} codes[] = {
+		{ 36, 36, NL80211_CHAN_WIDTH_20 },
+		{ 38, 40, NL80211_CHAN_WIDTH_40 },
+		{ 38, 36, NL80211_CHAN_WIDTH_40 },
+		{ 42, 48, NL80211_CHAN_WIDTH_80 },
+		{ 42, 44, NL80211_CHAN_WIDTH_80 },
+		{ 42, 40, NL80211_CHAN_WIDTH_80 },
+		{ 42, 36, NL80211_CHAN_WIDTH_80 },
+		{ 50, 64, NL80211_CHAN_WIDTH_160 },
+		{ 50, 60, NL80211_CHAN_WIDTH_160 },
+		{ 50, 56, NL80211_CHAN_WIDTH_160 },
+		{ 50, 52, NL80211_CHAN_WIDTH_160 },
+		{ 50, 48, NL80211_CHAN_WIDTH_160 },
+		{ 50, 44, NL80211_CHAN_WIDTH_160 },
+		{ 50, 40, NL80211_CHAN_WIDTH_160 },
+		{ 50, 36, NL80211_CHAN_WIDTH_160 },
+	};
+	struct ieee80211_channel channels[8] = {};
+	struct ieee80211_supported_band band = {
+		.channels = channels,
+		.n_channels = ARRAY_SIZE(channels),
+	};
+	struct wiphy *wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	struct cfg80211_chan_def chandef;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	for (i = 0; i < ARRAY_SIZE(channels); i++) {
+		channels[i].band = NL80211_BAND_5GHZ;
+		channels[i].center_freq = 5180 + 20 * i;
+	}
+	wiphy->bands[NL80211_BAND_5GHZ] = &band;
+
+	for (i = 0; i < ARRAY_SIZE(codes); i++) {
+		KUNIT_ASSERT_TRUE_MSG(test,
+				      centauri_link_channel(wiphy, codes[i].center,
+							    1, i, &chandef),
+				      "code %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, chandef.chan->center_freq,
+				    5000 + 5 * codes[i].primary, "code %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, chandef.center_freq1,
+				    5000 + 5 * codes[i].center, "code %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, chandef.width, codes[i].width,
+				    "code %u", i);
+	}
+
+	/* No channel, no such width code or band, and one the radio lacks. */
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 0, 1, 0, &chandef));
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 50, 1, 15, &chandef));
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 36, 3, 0, &chandef));
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 155, 1, 3, &chandef));
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 7, 2, 3, &chandef));
+
+	/* A bogus 5 GHz number must not resolve to a real 6 GHz channel. */
+	wiphy->bands[NL80211_BAND_5GHZ] = NULL;
+	wiphy->bands[NL80211_BAND_6GHZ] = &band;
+	band.n_channels = 1;
+	channels[0].band = NL80211_BAND_6GHZ;
+	channels[0].center_freq = 5995;
+	KUNIT_EXPECT_TRUE(test, centauri_link_channel(wiphy, 9, 2, 0, &chandef));
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 199, 1, 0, &chandef));
+
+	wiphy->bands[NL80211_BAND_6GHZ] = NULL;
+	wiphy->bands[NL80211_BAND_2GHZ] = &band;
+	channels[0].band = NL80211_BAND_2GHZ;
+	channels[0].center_freq = 2412;
+	KUNIT_EXPECT_TRUE(test, centauri_link_channel(wiphy, 3, 0, 2, &chandef));
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 7, 0, 6, &chandef));
+	channels[0].center_freq = 2427;
+	KUNIT_EXPECT_FALSE(test, centauri_link_channel(wiphy, 2, 0, 1, &chandef));
+	channels[0].center_freq = 2484;
+	KUNIT_ASSERT_TRUE(test, centauri_link_channel(wiphy, 14, 0, 0, &chandef));
+	KUNIT_EXPECT_EQ(test, chandef.width, NL80211_CHAN_WIDTH_20_NOHT);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1263,6 +1344,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_mic_failure_key_test),
 	KUNIT_CASE(centauri_eht_caps_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
+	KUNIT_CASE(centauri_link_channel_test),
 	KUNIT_CASE(centauri_rx_queue_limit_test),
 	KUNIT_CASE(centauri_rx_ring_wrap_test),
 	KUNIT_CASE(centauri_rx_budget_test),
