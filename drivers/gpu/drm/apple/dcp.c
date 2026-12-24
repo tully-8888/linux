@@ -2070,8 +2070,12 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 	metadata = id->metadata_valid ? id->metadata : id->adt;
 	*generation = id->generation;
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
-	/* PQ content is shown as EDR up to the peak (see dcp_edr_prepare()). */
-	if (READ_ONCE(dcp->panel.peak_nits)) {
+	/*
+	 * PQ content is shown as EDR up to the peak (see dcp_edr_prepare()), and
+	 * only where the connector takes it.  Hyprland for one draws in BT.2020
+	 * as soon as an EDID lists it, whether or not it can say so.
+	 */
+	if (READ_ONCE(dcp->panel.peak_nits) && dcp->panel.hdr_offered) {
 		metadata.pq = true;
 		metadata.static_metadata_type1 = true;
 		metadata.bt2020_rgb = true;
@@ -6183,7 +6187,7 @@ static bool dcp_panel_hdr_known(const struct apple_dcp *dcp)
  * dcp_panel_read_adt()), and the firmware interface has to be one whose swaps
  * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
  * (dcp_panel_edr_supported()).  Then the panel_hdr parameter and the list above
- * decide.
+ * decide.  The panel's EDID follows the answer (dcp_panel_edid_snapshot()).
  */
 bool dcp_panel_edr(struct platform_device *pdev)
 {
@@ -6192,6 +6196,7 @@ bool dcp_panel_edr(struct platform_device *pdev)
 		    dcp->panel.edr_ceiling;
 	bool offer = dcp_panel_hdr_offer(panel_hdr, able, dcp_panel_hdr_known(dcp));
 
+	dcp->panel.hdr_offered = offer;
 	if (able && !offer)
 		dev_info(dcp->dev,
 			 "HDR on the built-in panel isn't offered: %s\n",

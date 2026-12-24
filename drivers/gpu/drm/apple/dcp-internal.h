@@ -385,6 +385,8 @@ struct dcp_panel {
 	const struct dcp_color_space *color_target;
 	/// panel gamut parsed from the raw ADT; UNSPECIFIED if absent
 	enum dcp_panel_gamut gamut;
+	/// the panel's connector offers HDR (dcp_panel_edr())
+	bool hdr_offered;
 };
 
 /*

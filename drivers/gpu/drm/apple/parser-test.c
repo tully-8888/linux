@@ -2904,6 +2904,52 @@ static void parser_panel_identity_absent(struct kunit *test)
 							       &generation)), -ENODEV);
 }
 
+/*
+ * A panel's EDID lists PQ and BT.2020 only while its connector takes them. A
+ * compositor that goes by the EDID alone would otherwise draw in BT.2020 for a
+ * panel that shows its frames as sRGB.
+ */
+static void parser_panel_edid_hdr_offer(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_panel_identity *id = kunit_kzalloc(test, sizeof(*id), GFP_KERNEL);
+	const struct drm_edid *edid;
+	const u8 *raw;
+	u64 generation;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, id);
+	spin_lock_init(&dcp->metadata.lock);
+	strscpy(id->adt.manufacturer, "APP");
+	strscpy(id->adt.name, "Apple Panel");
+	dcp->panel_identity = id;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel.width_mm = 345;
+	dcp->panel.height_mm = 216;
+	dcp->panel.color_target = dcp_color_space_lookup("display-p3");
+	dcp->panel.peak_nits = 1600;
+
+	/* HDR headroom, but no HDR on the connector (dcp_panel_edr()). */
+	edid = dcp_panel_edid_snapshot(dcp, &panel_test_mode, 1, &generation);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	raw = (const u8 *)drm_edid_raw(edid);
+	KUNIT_EXPECT_EQ(test, raw[126], 0);
+	KUNIT_EXPECT_TRUE(test, dcp_edid_has_color_space((const struct edid *)raw,
+							 dcp->panel.color_target));
+	drm_edid_free(edid);
+
+	dcp->panel.hdr_offered = true;
+	edid = dcp_panel_edid_snapshot(dcp, &panel_test_mode, 1, &generation);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	raw = (const u8 *)drm_edid_raw(edid);
+	KUNIT_ASSERT_EQ(test, raw[126], 1);
+	/* The colorimetry block's BT.2020 RGB, then the HDR block's PQ and 1600 nits. */
+	KUNIT_EXPECT_EQ(test, raw[EDID_LENGTH + 6], 0x80);
+	KUNIT_EXPECT_EQ(test, raw[EDID_LENGTH + 10], 0x05);
+	KUNIT_EXPECT_EQ(test, raw[EDID_LENGTH + 12], 160);
+	drm_edid_free(edid);
+}
+
 static void blob_timing_dimension(struct parser_blob *blob, const char *key,
 				  s64 active, s64 total, s64 porch, s64 sync, s64 rate)
 {
@@ -3866,6 +3912,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_v13_5_publication),
 	KUNIT_CASE(parser_panel_j604_m4_edid),
 	KUNIT_CASE(parser_panel_identity_absent),
+	KUNIT_CASE(parser_panel_edid_hdr_offer),
 	KUNIT_CASE(parser_adt_long_serial),
 	KUNIT_CASE(parser_adt_bounds),
 	KUNIT_CASE(parser_identity_bounds),
