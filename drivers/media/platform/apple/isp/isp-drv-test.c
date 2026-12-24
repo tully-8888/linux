@@ -359,6 +359,20 @@ static void isp_test_firmware_lifetime(struct kunit *test)
 	}
 }
 
+/* H17 firmware opens the fourth metadata section with the exposure everywhere. */
+static void isp_test_h17_exposure_report(struct kunit *test)
+{
+	const struct of_device_id *match;
+
+	for (match = apple_isp_of_match; match->compatible[0]; match++) {
+		const struct apple_isp_hw *hw = match->data;
+
+		if (hw->fw_abi == ISP_FW_ABI_H17)
+			KUNIT_EXPECT_TRUE_MSG(test, hw->meta_exposure, "%s",
+					      match->compatible);
+	}
+}
+
 static void isp_test_sensor_sysfs(struct kunit *test)
 {
 	struct device *dev = kunit_device_register(test, "apple-isp-sensor-test");
@@ -638,6 +652,7 @@ static void isp_test_t8132_pmp_scratch(struct kunit *test)
 
 static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_firmware_lifetime),
+	KUNIT_CASE(isp_test_h17_exposure_report),
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
 	KUNIT_CASE(isp_test_pm_hibernation),
