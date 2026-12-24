@@ -859,6 +859,11 @@ module_param(fw27_vrr_live, int, 0444);
 MODULE_PARM_DESC(fw27_vrr_live,
 		 "FW27 internal panel: change the refresh rate without a mode set: -1 from the device tree (default), 0 never, 1 always");
 
+static bool video_underlay = true;
+module_param(video_underlay, bool, 0444);
+MODULE_PARM_DESC(video_underlay,
+		 "FW27 internal panel: offer the video plane below the desktop where the device tree lists its surface (default: on)");
+
 static bool unstable_edid = true;
 module_param(unstable_edid, bool, 0644);
 MODULE_PARM_DESC(unstable_edid, "Enable unstable EDID retrival support");
@@ -11676,6 +11681,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			set_bit(surf, dcp->iomfb_surfaces);
 		surf++;
 	}
+	if (!video_underlay && fw_compat == DCP_FIRMWARE_V_27_0)
+		clear_bit(APPLE_UNDERLAY_SURF, dcp->iomfb_surfaces);
 	if (dcp_is_ext26(dcp)) {
 		bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 		set_bit(0, dcp->iomfb_surfaces);
