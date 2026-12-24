@@ -8,6 +8,12 @@
 
 &dcp {
 	/*
+	 * The desktop is surface 0, the cursor surface 1 above it, and a linear
+	 * video plane surface 2 below it. Surface 3 is the camera indicator's.
+	 */
+	apple,iomfb-surfaces = <1 1 1 0>;
+
+	/*
 	 * The 14.2-inch 3024x1964 mini-LED panel of J314/J414/J514. The OS takes
 	 * the dimensions from the ADT when it has them; this J714s ADT does not.
 	 */
