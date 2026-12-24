@@ -1196,6 +1196,14 @@ impl AsahiPlatformDriver {
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
         let resources = regs::Resources::new(pdev)?;
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
+        #[cfg(CONFIG_TRANSPARENT_HUGEPAGE)]
+        if let Err(error) = drm.create_huge_mount() {
+            dev_warn!(
+                pdev.as_ref(),
+                "No huge pages for GEM objects: {:?}\n",
+                error
+            );
+        }
         // SAFETY: Every adapter calls close_binding in unbind before devres;
         // probe errors drop this local owner while the bound callback is live.
         let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
@@ -1276,6 +1284,14 @@ impl AsahiPlatformDriver {
             let resources = regs::Resources::new(pdev)?;
             let res = regs::G17Resources::new(pdev)?;
             let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
+            #[cfg(CONFIG_TRANSPARENT_HUGEPAGE)]
+            if let Err(error) = drm.create_huge_mount() {
+                dev_warn!(
+                    pdev.as_ref(),
+                    "No huge pages for GEM objects: {:?}\n",
+                    error
+                );
+            }
             // SAFETY: Every adapter calls close_binding in unbind before devres;
             // probe errors drop this local owner while the bound callback is live.
             let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };

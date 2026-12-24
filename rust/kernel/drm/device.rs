@@ -13,7 +13,10 @@ use crate::{
         driver::AllocImpl,
         private::Sealed, //
     },
-    error::from_err_ptr,
+    error::{
+        from_err_ptr,
+        to_result, //
+    },
     prelude::*,
     sync::{
         aref::{
@@ -273,6 +276,20 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         // `Self` cannot be copied or sent to another thread - ensuring that `drm_dev_register`
         // won't be called during its lifetime and that the device is unregistered.
         Ok(Self(unsafe { ARef::from_raw(raw_drm) }, NotThreadSafe))
+    }
+
+    /// Backs the GEM objects created from now on with a tmpfs mount of their own, which uses
+    /// huge pages where one fits within the object.
+    ///
+    /// C API: `drm_gem_huge_mnt_create()`. The mount lives as long as the device.
+    #[cfg(CONFIG_TRANSPARENT_HUGEPAGE)]
+    pub fn create_huge_mount(&self) -> Result {
+        // SAFETY: `self.as_raw()` is a valid DRM device. It is not registered and this type
+        // cannot be shared between threads, so nothing else uses its mount. The option string
+        // is only read during the call.
+        to_result(unsafe {
+            bindings::drm_gem_huge_mnt_create(self.as_raw(), c"within_size".as_char_ptr())
+        })
     }
 }
 
