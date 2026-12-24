@@ -854,6 +854,11 @@ module_param(notify_clients_form, int, 0644);
 MODULE_PARM_DESC(notify_clients_form,
 		 "H17 update_notify_clients_dcp: 0 client numbers (default), 1 client flags, 9 states, 2 client flags, 14 states");
 
+static int fw27_vrr_live = -1;
+module_param(fw27_vrr_live, int, 0444);
+MODULE_PARM_DESC(fw27_vrr_live,
+		 "FW27 internal panel: change the refresh rate without a mode set: -1 from the device tree (default), 0 never, 1 always");
+
 static bool unstable_edid = true;
 module_param(unstable_edid, bool, 0644);
 MODULE_PARM_DESC(unstable_edid, "Enable unstable EDID retrival support");
@@ -11432,7 +11437,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    (dcp->index < 1 || dcp->index > dcp->hw.s2r_indexed_layouts))
 		return dev_err_probe(dev, -EINVAL, "invalid external display index\n");
 	of_property_read_u32(dev->of_node, "apple,dcp-endpoint", &dcp->peer_endpoint);
-	dcp->fw27_vrr_live = of_property_read_bool(dev->of_node, "apple,fw27-vrr-live");
+	dcp->fw27_vrr_live = fw27_vrr_live < 0 ?
+		of_property_read_bool(dev->of_node, "apple,fw27-vrr-live") : fw27_vrr_live;
 	if (of_property_read_bool(dev->of_node, "apple,typec-hybrid-first"))
 		dcp_typec_hybrid_first_dt();
 	if (of_property_read_bool(dev->of_node, "apple,sleep-host-stop")) {
