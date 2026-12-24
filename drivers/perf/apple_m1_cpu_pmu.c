@@ -867,12 +867,17 @@ static int __m1_pmu_get_event_idx(struct pmu_hw_events *cpuc,
 	return -EAGAIN;
 }
 
+static unsigned long m1_pmu_get_event_affinity(unsigned int event)
+{
+	return m1_pmu_event_affinity[event];
+}
+
 static int m1_pmu_get_event_idx(struct pmu_hw_events *cpuc,
 				struct perf_event *event)
 {
-	unsigned long evtype = event->hw.config_base & M1_PMU_CFG_EVENT;
+	unsigned int evtype = event->hw.config_base & M1_PMU_CFG_EVENT;
 
-	return __m1_pmu_get_event_idx(cpuc, m1_pmu_event_affinity[evtype]);
+	return __m1_pmu_get_event_idx(cpuc, m1_pmu_get_event_affinity(evtype));
 }
 
 static int m4_pmu_get_event_idx(struct pmu_hw_events *cpuc,
@@ -1023,15 +1028,29 @@ static int m3_pmu_map_pmuv3_event(unsigned int eventsel)
 	return __m1_pmu_map_pmuv3_event(m3_pmu_pmceid_map, eventsel);
 }
 
-static void m1_pmu_init_pmceid(struct arm_pmu *pmu)
+/*
+ * Tell KVM which PMUv3 events a guest can count, and which counters can count
+ * all of them. PMUv3 has no way to describe an event's counter affinity, so
+ * only those counters can back a guest's event counters.
+ */
+static void m1_pmu_init_pmuv3(struct arm_pmu *pmu,
+			      unsigned long (*event_affinity)(unsigned int event))
 {
-	unsigned int event;
+	unsigned long cntr_mask = GENMASK(M1_PMU_NR_COUNTERS - 1, 0);
+	unsigned int eventsel;
+	int event;
 
 	bitmap_zero(pmu->pmceid_bitmap, ARMV8_PMUV3_MAX_COMMON_EVENTS);
-	for (event = 0; event < ARMV8_PMUV3_MAX_COMMON_EVENTS; event++) {
-		if (pmu->map_pmuv3_event(event) >= 0)
-			set_bit(event, pmu->pmceid_bitmap);
+	for (eventsel = 0; eventsel < ARMV8_PMUV3_MAX_COMMON_EVENTS; eventsel++) {
+		event = pmu->map_pmuv3_event(eventsel);
+		if (event < 0)
+			continue;
+
+		set_bit(eventsel, pmu->pmceid_bitmap);
+		cntr_mask &= event_affinity(event);
 	}
+
+	bitmap_from_u64(pmu->pmuv3_cntr_mask, cntr_mask);
 }
 
 static void __m1_pmu_reset(unsigned int nr_counters)
@@ -1117,7 +1136,7 @@ static int m1_pmu_init(struct arm_pmu *cpu_pmu, u32 flags)
 	cpu_pmu->set_event_filter = m1_pmu_set_event_filter;
 
 	cpu_pmu->map_pmuv3_event  = m1_pmu_map_pmuv3_event;
-	m1_pmu_init_pmceid(cpu_pmu);
+	m1_pmu_init_pmuv3(cpu_pmu, m1_pmu_get_event_affinity);
 
 	bitmap_set(cpu_pmu->cntr_mask, 0, M1_PMU_NR_COUNTERS);
 	cpu_pmu->attr_groups[ARMPMU_ATTR_GROUP_EVENTS] = &m1_pmu_events_attr_group;
@@ -1162,7 +1181,7 @@ static int m4_pmu_init(struct arm_pmu *cpu_pmu)
 	cpu_pmu->map_event	  = m4_pmu_map_event;
 	cpu_pmu->get_event_idx	  = m4_pmu_get_event_idx;
 	cpu_pmu->map_pmuv3_event  = m4_pmu_map_pmuv3_event;
-	m1_pmu_init_pmceid(cpu_pmu);
+	m1_pmu_init_pmuv3(cpu_pmu, m4_pmu_event_affinity);
 
 	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
 	bitmap_from_u64(cpu_pmu->cntr_mask, M4_PMU_CNTR_MASK);
@@ -1193,7 +1212,7 @@ static int m3_pmu_init(struct arm_pmu *cpu_pmu)
 	cpu_pmu->map_event	  = m3_pmu_map_event;
 	cpu_pmu->get_event_idx	  = m3_pmu_get_event_idx;
 	cpu_pmu->map_pmuv3_event  = m3_pmu_map_pmuv3_event;
-	m1_pmu_init_pmceid(cpu_pmu);
+	m1_pmu_init_pmuv3(cpu_pmu, m3_pmu_event_affinity);
 
 	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
 	bitmap_from_u64(cpu_pmu->cntr_mask, M3_PMU_CNTR_MASK);
@@ -1241,7 +1260,7 @@ static int t6050_pmu_init(struct arm_pmu *cpu_pmu)
 	cpu_pmu->map_event	  = t6050_pmu_map_event;
 	cpu_pmu->get_event_idx	  = t6050_pmu_get_event_idx;
 	cpu_pmu->map_pmuv3_event  = t6050_pmu_map_pmuv3_event;
-	m1_pmu_init_pmceid(cpu_pmu);
+	m1_pmu_init_pmuv3(cpu_pmu, t6050_pmu_event_affinity);
 
 	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
 	bitmap_from_u64(cpu_pmu->cntr_mask, T6050_PMU_CNTR_MASK);

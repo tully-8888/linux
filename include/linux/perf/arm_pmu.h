@@ -108,6 +108,11 @@ struct arm_pmu {
 	 * Called by KVM to map the PMUv3 event space onto non-PMUv3 hardware.
 	 */
 	int		(*map_pmuv3_event)(unsigned int eventsel);
+	/*
+	 * The counters that can each count every event map_pmuv3_event() maps,
+	 * as PMUv3 requires of an event counter. Non-PMUv3 hardware only.
+	 */
+	DECLARE_BITMAP(pmuv3_cntr_mask, ARMPMU_MAX_HWEVENTS);
 	DECLARE_BITMAP(cntr_mask, ARMPMU_MAX_HWEVENTS);
 	bool		secure_access; /* 32-bit ARM only */
 	struct platform_device	*plat_device;

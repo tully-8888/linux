@@ -981,6 +981,111 @@ static void m1pmu_test_pmuv3_placeable(struct kunit *test)
 	}
 }
 
+/* The counters KVM may use for a guest's event counters, by definition. */
+static void m1pmu_test_variant_pmuv3_counters(struct kunit *test)
+{
+	const struct m1pmu_test_variant *v = test->param_value;
+	struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
+	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+	struct perf_event *event = m1pmu_test_event(test, pmu, PERF_TYPE_RAW, 0);
+	unsigned int cntr, ev;
+
+	for_each_set_bit(cntr, pmu->cntr_mask, ARMPMU_MAX_HWEVENTS) {
+		bool all = true;
+
+		/* With one counter free, an event is placed there or nowhere. */
+		for_each_set_bit(ev, pmu->pmceid_bitmap,
+				 ARMV8_PMUV3_MAX_COMMON_EVENTS) {
+			bitmap_fill(cpuc->used_mask, ARMPMU_MAX_HWEVENTS);
+			__clear_bit(cntr, cpuc->used_mask);
+			event->hw.config_base = pmu->map_pmuv3_event(ev);
+			if (pmu->get_event_idx(cpuc, event) != cntr)
+				all = false;
+		}
+		KUNIT_EXPECT_EQ_MSG(test, test_bit(cntr, pmu->pmuv3_cntr_mask),
+				    all, "counter %u", cntr);
+	}
+	KUNIT_EXPECT_TRUE(test, bitmap_subset(pmu->pmuv3_cntr_mask,
+					      pmu->cntr_mask,
+					      ARMPMU_MAX_HWEVENTS));
+}
+
+/* One shared counter on M1 and M2, none on M3 and M4, six from M5 on. */
+static void m1pmu_test_pmuv3_counters(struct kunit *test)
+{
+	static const struct {
+		const char *compat;
+		u64 mask;
+	} want[] = {
+		{ "apple,firestorm-pmu",	BIT(7) },
+		{ "apple,avalanche-pmu",	BIT(7) },
+		{ "apple,t6030-pmu",		0 },
+		{ "apple,t6040-pmu",		0 },
+		{ "apple,t6050-pmu",		GENMASK(7, 2) },
+		{ "apple,t8142-pmu",		GENMASK(7, 2) },
+		{ "apple,t8152-pmu",		GENMASK(7, 2) },
+	};
+	unsigned int i;
+	u64 mask;
+
+	for (i = 0; i < ARRAY_SIZE(want); i++) {
+		struct arm_pmu *pmu = m1pmu_test_pmu(test, want[i].compat);
+
+		bitmap_to_arr64(&mask, pmu->pmuv3_cntr_mask,
+				ARMPMU_MAX_HWEVENTS);
+		KUNIT_EXPECT_EQ_MSG(test, mask, want[i].mask, "%s",
+				    want[i].compat);
+	}
+}
+
+/*
+ * KVM backs each guest event counter, and the guest's cycle counter, with a
+ * perf event of its own. Whatever mix of events the guest counts, and
+ * whenever the cycle counter's event is added, each one must get a counter.
+ */
+static void m1pmu_test_variant_pmuv3_mixes(struct kunit *test)
+{
+	const struct m1pmu_test_variant *v = test->param_value;
+	struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
+	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+	struct perf_event *event = m1pmu_test_event(test, pmu, PERF_TYPE_RAW, 0);
+	unsigned int nr = bitmap_weight(pmu->pmuv3_cntr_mask,
+					ARMPMU_MAX_HWEVENTS);
+	unsigned int raw[ARMV8_PMUV3_MAX_COMMON_EVENTS];
+	unsigned int cycles, ev, i, nr_raw = 0, pos;
+	u64 mix, nr_mixes;
+
+	if (!nr)
+		kunit_skip(test, "no counter counts every PMUv3 event");
+
+	for_each_set_bit(ev, pmu->pmceid_bitmap, ARMV8_PMUV3_MAX_COMMON_EVENTS)
+		raw[nr_raw++] = pmu->map_pmuv3_event(ev);
+	cycles = pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES);
+
+	nr_mixes = int_pow(nr_raw, nr);
+	for (mix = 0; mix < nr_mixes; mix++) {
+		for (pos = 0; pos <= nr; pos++) {
+			u64 left = mix;
+
+			bitmap_zero(cpuc->used_mask, ARMPMU_MAX_HWEVENTS);
+			for (i = 0; i <= nr; i++) {
+				if (i == pos)
+					event->hw.config_base = cycles;
+				else
+					event->hw.config_base =
+						raw[do_div(left, nr_raw)];
+				if (pmu->get_event_idx(cpuc, event) >= 0)
+					continue;
+
+				KUNIT_FAIL_AND_ABORT(test,
+						     "mix %llu, cycle counter %u: no counter for event %u",
+						     mix, pos, i);
+			}
+		}
+	}
+	kunit_info(test, "%u event counters, %llu mixes\n", nr, nr_mixes);
+}
+
 static const char *m1pmu_test_show(struct kunit *test,
 				   const struct attribute_group *grp,
 				   const char *name)
@@ -1336,6 +1441,11 @@ static struct kunit_case m1pmu_test_cases[] = {
 	KUNIT_CASE(m1pmu_test_hw_events_placeable),
 	KUNIT_CASE(m1pmu_test_pmuv3_map),
 	KUNIT_CASE(m1pmu_test_pmuv3_placeable),
+	KUNIT_CASE_PARAM(m1pmu_test_variant_pmuv3_counters,
+			 m1pmu_test_variant_gen_params),
+	KUNIT_CASE(m1pmu_test_pmuv3_counters),
+	KUNIT_CASE_PARAM(m1pmu_test_variant_pmuv3_mixes,
+			 m1pmu_test_variant_gen_params),
 	KUNIT_CASE(m1pmu_test_sysfs),
 	KUNIT_CASE(m1pmu_test_sysfs_events_round_trip),
 	KUNIT_CASE(m1pmu_test_handle_irq_filters_overflow),
