@@ -485,6 +485,16 @@ static bool tmigr_check_migrator(struct tmigr_group *group, u8 childmask)
 	return false;
 }
 
+/* Returns true, when no child of the group is active. */
+static bool tmigr_check_idle(struct tmigr_group *group)
+{
+	union tmigr_state s;
+
+	s.state = atomic_read(&group->migr_state);
+
+	return s.migrator == TMIGR_NONE;
+}
+
 static bool tmigr_check_migrator_and_lonely(struct tmigr_group *group, u8 childmask)
 {
 	bool lonely, migrator = false;
@@ -1346,7 +1356,14 @@ static bool tmigr_inactive_up(struct tmigr_group *group,
 	/* Event Handling */
 	tmigr_update_events(group, child, data);
 
-	return walk_done;
+	/*
+	 * Another child might have been the last one to go idle after the state
+	 * update above. If it looked at the group events before this event was
+	 * enqueued, the parent does not know about the event. The lock of @group
+	 * guarantees that the idle state is visible here in this case, so
+	 * continue the walk to propagate the event.
+	 */
+	return walk_done && !tmigr_check_idle(group);
 }
 
 static u64 __tmigr_cpu_deactivate(struct tmigr_cpu *tmc, u64 nextexp)
