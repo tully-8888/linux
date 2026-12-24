@@ -1264,7 +1264,7 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
 		return -EINVAL;
 
 	extra = interval->pixel_format == V4L2_PIX_FMT_P010 ? 0 :
-		apple_isp_fast_rate(isp, isp->presets[i].output_dim);
+		apple_isp_fast_rate(isp, &isp->presets[i]);
 	if (interval->index >= isp_num_rates(extra))
 		return -EINVAL;
 
@@ -1364,7 +1364,7 @@ static int isp_vidioc_set_format(struct file *file, void *fh,
 	/* A rate above 30 holds only for the sizes that offer it. */
 	if (isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
 	    (fmt->pixelformat == V4L2_PIX_FMT_P010 ||
-	     isp->frame_rate != apple_isp_fast_rate(isp, preset->output_dim)))
+	     isp->frame_rate != apple_isp_fast_rate(isp, preset)))
 		isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
 
 	isp->vbq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1475,7 +1475,7 @@ static int isp_vidioc_set_param(struct file *file, void *fh,
 			struct isp_format *fmt = isp_get_current_format(isp);
 
 			if (fmt->pixelformat != V4L2_PIX_FMT_P010)
-				extra = apple_isp_fast_rate(isp, fmt->preset->output_dim);
+				extra = apple_isp_fast_rate(isp, fmt->preset);
 		}
 		*rate = isp_closest_frame_rate(tpf, extra);
 	}
