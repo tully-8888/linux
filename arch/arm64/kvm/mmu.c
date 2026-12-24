@@ -238,7 +238,13 @@ static void *stage2_memcache_zalloc_page(void *arg)
 
 static void *kvm_host_zalloc_pages_exact(size_t size)
 {
-	return alloc_pages_exact(size, GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	gfp_t gfp = GFP_KERNEL_ACCOUNT | __GFP_ZERO;
+
+	/* kvm_init_stage2_mmu() can do without a root of several tables */
+	if (size > PAGE_SIZE)
+		gfp |= __GFP_NOWARN;
+
+	return alloc_pages_exact(size, gfp);
 }
 
 static void *kvm_s2_zalloc_pages_exact(size_t size)
@@ -995,6 +1001,29 @@ static int kvm_init_ipa_range(struct kvm_s2_mmu *mmu, unsigned long type)
 }
 
 /*
+ * Concatenating up to 16 tables at the first level of stage-2 saves a level
+ * of lookup, but takes that much contiguous memory: 256K for a 40bit IPA
+ * space with 16K pages. One more level always reduces the root to one table.
+ *
+ * The architecture lets a walk start one level higher whenever the root has
+ * more than one table, as long as the PA size is large enough for that level.
+ * It is, if the largest IPA space we offer starts there.
+ */
+static bool kvm_s2_use_single_table_root(struct kvm_s2_mmu *mmu)
+{
+	s8 levels = kvm_stage2_levels(mmu);
+
+	if (is_protected_kvm_enabled() ||
+	    kvm_pgtable_stage2_pgd_size(mmu->vtcr) == PAGE_SIZE ||
+	    levels >= stage2_pgtable_levels(get_kvm_ipa_limit()))
+		return false;
+
+	mmu->vtcr &= ~VTCR_EL2_SL0;
+	mmu->vtcr |= VTCR_EL2_LVLS_TO_SL0(levels + 1);
+	return true;
+}
+
+/*
  * Assume that @pgt is valid and unlinked from the KVM MMU to free the
  * page-table without taking the kvm_mmu_lock and without performing any
  * TLB invalidations.
@@ -1080,6 +1109,8 @@ int kvm_init_stage2_mmu(struct kvm *kvm, struct kvm_s2_mmu *mmu, unsigned long t
 
 	mmu->arch = &kvm->arch;
 	err = KVM_PGT_FN(kvm_pgtable_stage2_init)(pgt, mmu, &kvm_s2_mm_ops);
+	if (err == -ENOMEM && kvm_s2_use_single_table_root(mmu))
+		err = KVM_PGT_FN(kvm_pgtable_stage2_init)(pgt, mmu, &kvm_s2_mm_ops);
 	if (err)
 		goto out_free_pgtable;
 
