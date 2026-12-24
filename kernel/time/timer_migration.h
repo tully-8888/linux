@@ -59,6 +59,10 @@ struct tmigr_event {
  *			group; It is used for the racy lockless check whether a
  *			remote expiry is required; it is always reliable
  * @events:		Timer queue for child events queued in the group
+ * @waker:		Idle CPU which wakes up for the first event when the
+ *			hierarchy is completely idle; is only used in the top
+ *			level group
+ * @waker_expires:	Expiry @waker is armed for
  * @migr_state:		State of the group (see union tmigr_state)
  * @level:		Hierarchy level of the group; Required during setup
  * @numa_node:		Required for setup only to make sure CPU and low level
@@ -82,6 +86,8 @@ struct tmigr_group {
 	struct tmigr_event	groupevt;
 	u64			next_expiry;
 	struct timerqueue_head	events;
+	struct tmigr_cpu	*waker;
+	u64			waker_expires;
 	atomic_t		migr_state;
 	unsigned int		level;
 	int			numa_node;
@@ -110,9 +116,10 @@ struct tmigr_group {
  * @tmgroup:		Pointer to the parent group
  * @groupmask:		mask of tmigr_cpu in the parent group
  * @wakeup:		Stores the first timer when the timer migration
- *			hierarchy is completely idle and remote expiry was done;
- *			is returned to timer code in the idle path and is only
- *			used in idle path.
+ *			hierarchy is completely idle and this CPU has to handle
+ *			it; is returned to timer code in the idle path and is
+ *			only used in idle path. It is KTIME_MAX when the CPU is
+ *			active or not armed for the hierarchy.
  * @cpuevt:		CPU event which could be enqueued into the parent group
  */
 struct tmigr_cpu {
