@@ -6,6 +6,8 @@
 #include <linux/rwsem.h>
 #include <linux/string.h>
 
+#include <kunit/static_stub.h>
+
 #include "shim.h"
 
 static DECLARE_RWSEM(apple_sep_fv_registration_lock);
@@ -92,6 +94,9 @@ int apple_sep_fv_unwrap_media_key(const u8 *wrapped, size_t wrapped_len,
 		.key = key,
 	};
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_sep_fv_unwrap_media_key, wrapped,
+				   wrapped_len, protection_class, key);
 
 	if (!wrapped || !wrapped_len || !key)
 		return -EINVAL;
@@ -439,6 +444,9 @@ int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped)
 		.wrapped = wrapped,
 	};
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_sep_fv_new_media_key, container_uuid,
+				   wrapped);
 
 	if (!container_uuid || !wrapped)
 		return -EINVAL;

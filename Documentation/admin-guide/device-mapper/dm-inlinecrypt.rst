@@ -127,3 +127,22 @@ must be a multiple of 4096 bytes for this example.
 	sectors=$(blockdev --getsz "$1") || exit 1
 	dmsetup create inlinecrypt1 --table "0 $sectors inlinecrypt aes-xts-plain64 \
 	:64:logon:fde:dminlinecrypt_test_key 0 $1 0 3 keytype:raw sector_size:4096 iv_large_sectors"
+
+Hardware-wrapped keys
+=====================
+
+The BLKCRYPTOGENERATEKEY ioctl of the backing device makes a hardware-wrapped
+key once. After every boot BLKCRYPTOPREPAREKEY turns it into the form that the
+table takes (Documentation/block/inline-encryption.rst). Load that as the
+payload of a logon key, and name its size and the key type in the table::
+
+	:64:logon:fde:dminlinecrypt_hw_key 0 $1 0 3 keytype:hw-wrapped sector_size:4096 iv_large_sectors
+
+On Apple silicon the NVMe driver passes both ioctls to the Secure Enclave. They
+fail with ENODEV while the driver for it (CONFIG_APPLE_SEP) is not bound.
+
+- The key to store is 40 bytes long and only the enclave that made it can
+  prepare it. Keep a backup of the data elsewhere.
+- Preparing it takes no passphrase. Encrypt the stored key, or anyone who can
+  read it and boot this Mac can open the volume.
+- Hibernation makes a prepared key void. Do not hibernate with such a mapping.
