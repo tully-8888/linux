@@ -108,6 +108,9 @@ struct btrfs_bio {
 	/* A synchronous direct reader is waiting for this submission. */
 	bool sync_direct_read:1;
 
+	/* An asynchronous direct read (io_uring, libaio). */
+	bool async_direct_read:1;
+
 	/* A synchronous direct writer is waiting for this submission. */
 	bool sync_direct_write:1;
 

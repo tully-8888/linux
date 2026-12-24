@@ -875,6 +875,8 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	btrfs_bio_init(bbio, BTRFS_I(iter->inode), file_offset,
 		       btrfs_dio_end_io, bio->bi_private);
 	bbio->sync_direct_read = dio_data->sync_direct_read;
+	bbio->async_direct_read = !(iter->flags & IOMAP_WRITE) &&
+				  !dio_data->sync_direct_read;
 	bbio->sync_direct_write = dio_data->sync_direct_write;
 	if (dio_data->sync_direct_read && !dio_data->deferred_csum_bbio)
 		bbio->deferred_csum_slot = &dio_data->deferred_csum_bbio;

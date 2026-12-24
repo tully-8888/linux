@@ -527,6 +527,21 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 	return true;
 }
 
+/*
+ * The largest asynchronous direct read that is verified by the task completing
+ * it. A larger one is worth handing to a worker of its own, so that the next
+ * completion is not held up by its checksums.
+ */
+#define BTRFS_INLINE_ASYNC_READ_MAX	SZ_64K
+
+static bool btrfs_wants_inline_verify(const struct btrfs_bio *bbio)
+{
+	if (bbio->sync_direct_read)
+		return true;
+	return bbio->async_direct_read &&
+	       bbio->saved_iter.bi_size <= BTRFS_INLINE_ASYNC_READ_MAX;
+}
+
 static void btrfs_simple_end_io(struct bio *bio)
 {
 	struct btrfs_bio *bbio = btrfs_bio(bio);
@@ -563,7 +578,7 @@ static void btrfs_simple_end_io(struct bio *bio)
 		 * checksum buffers. preemptible() safely evaluates to false
 		 * when CONFIG_PREEMPT_COUNT=n, falling back to btrfs-endio.
 		 */
-		if (bio_op(bio) == REQ_OP_READ && bbio->sync_direct_read &&
+		if (bio_op(bio) == REQ_OP_READ && btrfs_wants_inline_verify(bbio) &&
 		    preemptible() && !irqs_disabled() && !rcu_preempt_depth() &&
 		    btrfs_try_inline_read_endio(bbio))
 			return;
