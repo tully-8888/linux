@@ -77,6 +77,6 @@ released other buffers by the next sysfs or fdinfo sample.
 
 Correlate the event with the operation's timestamp, task and return value.
 An optional allocation can fail without failing the ioctl. The held-memory
-eviction threshold, page allocation failures and GPU address space exhaustion
-do not emit this event. When comparing fdinfo snapshots, group descriptors
-by ``drm-client-id`` to count a shared file once.
+eviction threshold, the reserves of system memory, page allocation failures and
+GPU address space exhaustion do not emit this event. When comparing fdinfo
+snapshots, group descriptors by ``drm-client-id`` to count a shared file once.

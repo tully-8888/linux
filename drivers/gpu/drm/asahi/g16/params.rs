@@ -144,7 +144,8 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS
         | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
         | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
-        | crate::mmu::idle_vm_reclaim_feature();
+        | crate::mmu::idle_vm_reclaim_feature()
+        | crate::gem::POPULATE_RESERVE_FEATURE;
     params.gpu_generation = gpu.cfg.gpu_generation;
     params.gpu_variant = gpu.cfg.gpu_variant as u32;
     params.gpu_revision = gpu.cfg.gpu_revision;

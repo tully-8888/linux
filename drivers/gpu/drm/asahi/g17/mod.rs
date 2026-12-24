@@ -3541,6 +3541,7 @@ impl gpu::Gpu for Gpu {
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
                 | crate::mmu::idle_vm_reclaim_feature()
+                | crate::gem::POPULATE_RESERVE_FEATURE
                 | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
                 | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT

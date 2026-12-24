@@ -16,6 +16,7 @@
 #include <linux/sched/signal.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
+#include <linux/swap.h>
 #include <linux/unaligned.h>
 
 #include "user_pages.h"
@@ -23,6 +24,20 @@
 u64 asahi_userptr_mem_available(void)
 {
 	return (u64)si_mem_available() << PAGE_SHIFT;
+}
+
+/*
+ * The anonymous and shmem memory that free swap could take, of which
+ * si_mem_available() counts nothing. Pinned GPU backing is unevictable and not
+ * part of it.
+ */
+u64 asahi_swappable_bytes(void)
+{
+	unsigned long pages = global_node_page_state(NR_ACTIVE_ANON) +
+			      global_node_page_state(NR_INACTIVE_ANON);
+	long swap = get_nr_swap_pages();
+
+	return swap > 0 ? (u64)min_t(unsigned long, pages, swap) << PAGE_SHIFT : 0;
 }
 
 bool asahi_userptr_fatal_signal_pending(void)

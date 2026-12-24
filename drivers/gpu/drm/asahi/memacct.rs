@@ -34,9 +34,10 @@
 //!   default, user and kernel objects together, the idle backing of user VMs is
 //!   released first, as TTM swaps out buffer objects over its own limit
 //!   ([`Ledger::populate`]). The ceiling only starts eviction: like TTM's, it never
-//!   refuses. An allocation fails only where the page allocator or the memory cgroup
-//!   fails it: GEM pages are allocated with `__GFP_RETRY_MAYFAIL`, so either returns
-//!   `ENOMEM` instead of calling the OOM killer.
+//!   refuses. An allocation fails where it would leave the system without a memory
+//!   reserve (`gem::admit_populate()`), and where the page allocator or the memory
+//!   cgroup fails it: GEM pages are allocated with `__GFP_RETRY_MAYFAIL`, so either
+//!   returns `ENOMEM` instead of calling the OOM killer.
 //! - Opt-in limits (none by default) admit a new user object only while its client,
 //!   and the device, stay within a fraction of RAM. A refused allocation fails with
 //!   `ENOMEM`, which userspace reports as out-of-device-memory.
@@ -849,6 +850,15 @@ impl Charge {
     pub(crate) fn user_current(commit: Commit) -> Self {
         let mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
         Self::user(commit, mm)
+    }
+
+    /// What the client of a user object holds, this object's held bytes among it (0 for other
+    /// objects).
+    pub(crate) fn client_held(&self) -> u64 {
+        match &self.kind {
+            Kind::User { commit, .. } => commit.client.resident(),
+            _ => 0,
+        }
     }
 
     /// The bytes that populating the object for the GPU adds to held memory: those of a user

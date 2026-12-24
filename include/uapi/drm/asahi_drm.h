@@ -664,11 +664,23 @@ enum drm_asahi_feature {
  * VM backing. The threshold itself never refuses an allocation; a per-client
  * or device allocation limit set by the administrator, the limits on memory
  * that idle reclaim never releases (such as GEM_USERPTR and shareable
- * objects), or the caller's memory cgroup, still can. Reclaim is best effort
- * and may release no pages. A feature bit like those of enum
- * drm_asahi_feature, defined here like bit 32.
+ * objects), the reserve of DRM_ASAHI_FEATURE_POPULATE_RESERVE, or the caller's
+ * memory cgroup, still can. Reclaim is best effort and may release no pages. A
+ * feature bit like those of enum drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM ((1ULL) << 49)
+
+/*
+ * DRM_ASAHI_FEATURE_POPULATE_RESERVE: a VM_BIND that would populate new user
+ * backing fails with ENOMEM if that would leave less system memory available
+ * than a reserve of up to 2 GiB. Half of what free swap could take counts as
+ * available. Idle GPU VM backing is reclaimed first. A client that holds little
+ * GPU memory is not checked. Userspace need not limit itself to a fixed share
+ * of RAM to protect the system. Without this bit, only the page allocator
+ * refuses, after reclaim has emptied the page cache. A feature bit like those
+ * of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_POPULATE_RESERVE ((1ULL) << 50)
 
 /*
  * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES: G18: compute commands accept

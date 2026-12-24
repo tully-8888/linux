@@ -185,6 +185,7 @@ pub(crate) fn held_user_sg_table<'a>(
     if adds == 0 {
         return mapped_sg_table(gem, dev);
     }
+    let _populating = admit_populate(adds, gem.charge.client_held())?;
     // Populating the pages for the GPU first evicts idle backing past the ceiling on held memory.
     memacct::LEDGER.populate(adds, mmu::evict_idle, || mapped_sg_table(gem, dev))
 }
@@ -569,6 +570,109 @@ fn current_userptr_available_bytes() -> u64 {
     // SAFETY: `si_mem_available()` is safe to call from sleepable ioctl context and already
     // excludes long-term pinned file-LRU pages via `si_mem_account_pinned_file_pages()`.
     unsafe { asahi_userptr_mem_available() }
+}
+
+/// `DRM_ASAHI_FEATURE_POPULATE_RESERVE`: user binds go through [`admit_populate`].
+pub(crate) const POPULATE_RESERVE_FEATURE: u64 = uapi::DRM_ASAHI_FEATURE_POPULATE_RESERVE as u64;
+
+/// Bytes that the live [`Populating`] guards were asked to add.
+static POPULATING: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a checked population in [`POPULATING`] until it has run.
+struct Populating(u64);
+
+impl Drop for Populating {
+    fn drop(&mut self) {
+        POPULATING.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+/// How much is missing to add `bytes` of pinned memory and still leave `reserve` (0: it fits).
+///
+/// `available` is what `si_mem_available()` reports. It leaves out `swappable`, the anonymous
+/// memory that free swap could take. Half of that counts, because zram keeps its compressed copy
+/// in RAM, and none of it once less than an eighth of the reserve is available.
+fn populate_shortfall(available: u64, swappable: u64, bytes: u64, reserve: u64) -> u64 {
+    let swap = if available < reserve / 8 {
+        0
+    } else {
+        swappable / 2
+    };
+    bytes
+        .saturating_add(reserve)
+        .saturating_sub(available.saturating_add(swap))
+}
+
+/// Admits the population of `bytes` of user backing for a client that already holds
+/// `client_held`, or refuses it with `ENOMEM` if it would leave less than the reserve that
+/// `GEM_USERPTR` keeps.
+///
+/// `__GFP_RETRY_MAYFAIL` fails a population without calling the OOM killer, but only after
+/// reclaim has taken the page cache and swapped out the other processes, whose next allocation
+/// then calls it. A client that stays within half of the reserve is not checked: a compositor
+/// must get its buffers under pressure, and that is what the reserve is for.
+///
+/// Idle backing of user VMs is released before a refusal: what userspace advised away becomes
+/// free, the rest swappable. Pages that a running population already took count twice, as gone
+/// and as still to come, which errs towards refusing.
+fn admit_populate(bytes: u64, client_held: u64) -> Result<Option<Populating>> {
+    let reserve = userptr_reserve_bytes(memacct::total_ram_bytes());
+    if client_held.saturating_add(bytes) <= reserve / 2 {
+        return Ok(None);
+    }
+    let in_flight = POPULATING
+        .fetch_add(bytes, Ordering::AcqRel)
+        .saturating_add(bytes);
+    let populating = Populating(bytes);
+    let shortfall = || {
+        // SAFETY: Only reads global memory counters.
+        let swappable = unsafe { asahi_swappable_bytes() };
+        populate_shortfall(
+            current_userptr_available_bytes(),
+            swappable,
+            in_flight,
+            reserve,
+        )
+    };
+    let short = shortfall();
+    if short != 0 {
+        // Twice the shortfall, as half of what becomes swappable counts.
+        mmu::evict_idle(short.saturating_mul(2));
+        if shortfall() != 0 {
+            return Err(ENOMEM);
+        }
+    }
+    Ok(Some(populating))
+}
+
+#[kernel::macros::kunit_tests(asahi_populate_reserve)]
+mod populate_reserve_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_population_must_leave_the_reserve() {
+        let reserve = userptr_reserve_bytes(64 * GIB);
+        assert_eq!(reserve, 2 * GIB);
+        assert_eq!(populate_shortfall(32 * GIB, 0, 30 * GIB, reserve), 0);
+        assert_eq!(populate_shortfall(32 * GIB, 0, 30 * GIB + 1, reserve), 1);
+        // 31 GiB asked with 16 GiB available.
+        assert_eq!(populate_shortfall(16 * GIB, 0, 31 * GIB, reserve), 17 * GIB);
+        assert_eq!(populate_shortfall(0, 0, u64::MAX, reserve), u64::MAX);
+    }
+
+    #[test]
+    fn half_of_the_swappable_memory_counts() {
+        let reserve = 2 * GIB;
+        assert_eq!(populate_shortfall(GIB, 8 * GIB, 3 * GIB, reserve), 0);
+        assert_eq!(populate_shortfall(GIB, 8 * GIB, 4 * GIB, reserve), GIB);
+        // Not with next to nothing available.
+        assert_eq!(
+            populate_shortfall(GIB / 8, 8 * GIB, GIB, reserve),
+            3 * GIB - GIB / 8
+        );
+    }
 }
 
 impl UserPages {
@@ -1196,6 +1300,7 @@ pub(crate) fn prepare_new_object_g15(gem: &Object) -> Result {
 extern "C" {
     fn asahi_user_mm_is_subpage() -> bool;
     fn asahi_userptr_mem_available() -> u64;
+    fn asahi_swappable_bytes() -> u64;
     fn asahi_userptr_fatal_signal_pending() -> bool;
     fn asahi_userptr_range_file_lru_bytes(
         addr: core::ffi::c_ulong,

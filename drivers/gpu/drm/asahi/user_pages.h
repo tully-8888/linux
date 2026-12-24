@@ -13,6 +13,7 @@ void asahi_copy_gpu_read_once(u8 *dst, const u8 *src, size_t len);
 /* Called from gem.rs. */
 bool asahi_user_mm_is_subpage(void);
 u64 asahi_userptr_mem_available(void);
+u64 asahi_swappable_bytes(void);
 bool asahi_userptr_fatal_signal_pending(void);
 long asahi_userptr_range_file_lru_bytes(unsigned long addr, unsigned long size,
 					u64 *out_bytes);
