@@ -1884,6 +1884,8 @@ static const struct apple_isp_hw apple_isp_hw_t6050 = {
 	/* ADT dart-ane0 dapf-instance-0: 0x581668000..0x581668003. */
 	.peer_doorbell = 0x581668000,
 	.peer_doorbell_value = 0x10,
+	/* No tile_gdc: enabling it stops the firmware on T6041 and T8142. */
+	.desk_view = true,
 	.fps60 = true,
 };
 
