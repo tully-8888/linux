@@ -392,6 +392,7 @@ impl Shared {
         self.cancel_timer(&self.poll);
         self.cancel_timer(&self.idle);
         self.cancel_timer(&self.housekeeping_timer);
+        self.cancel_timer(&self.expiry);
         self.flush_event_workers();
     }
 

@@ -1496,6 +1496,8 @@ const GOVERNOR_WORK: u64 = 6;
 /// Deferred housekeeping deadline when a completion drained the last in-flight work within
 /// `HOUSEKEEPING_NS`.
 const HOUSEKEEPING_WORK: u64 = 7;
+/// Deadlines beyond the idle rechecks: retained compute pools, heap shrink, slow retries.
+const EXPIRY_WORK: u64 = 8;
 
 /// Device state shared with the coprocessor callbacks and the event worker.
 #[pin_data(PinnedDrop)]
@@ -1587,6 +1589,8 @@ struct Shared {
     idle: DelayedWork<Shared, IDLE_WORK>,
     #[pin]
     housekeeping_timer: DelayedWork<Shared, HOUSEKEEPING_WORK>,
+    #[pin]
+    expiry: DelayedWork<Shared, EXPIRY_WORK>,
     /// M5: the thermal governor runs (the firmware has the host power budget word).
     governs: bool,
     /// Submission-capable device registered for compute-waiter effort wakeups.
@@ -1683,6 +1687,9 @@ impl_has_delayed_work! {
     impl HasDelayedWork<Shared, HOUSEKEEPING_WORK> for Shared { self.housekeeping_timer }
 }
 impl_has_delayed_work! {
+    impl HasDelayedWork<Shared, EXPIRY_WORK> for Shared { self.expiry }
+}
+impl_has_delayed_work! {
     impl HasDelayedWork<Shared, GOVERNOR_WORK> for Shared { self.governor }
 }
 impl WorkItem<GOVERNOR_WORK> for Shared {
@@ -1776,6 +1783,15 @@ impl WorkItem<IDLE_WORK> for Shared {
     }
 }
 impl WorkItem<HOUSEKEEPING_WORK> for Shared {
+    type Pointer = Arc<Shared>;
+    fn run(this: Arc<Shared>) {
+        if this.sleeping() {
+            return;
+        }
+        this.queue_events();
+    }
+}
+impl WorkItem<EXPIRY_WORK> for Shared {
     type Pointer = Arc<Shared>;
     fn run(this: Arc<Shared>) {
         if this.sleeping() {
@@ -2271,12 +2287,20 @@ impl Shared {
         }
     }
 
+    /// Runs an event pass after `delay_ns`. Queueing a pending timer does not shorten it, so
+    /// an expiry that is seconds away must not share the timer of the idle rechecks, the
+    /// longest of which is `BUSY_LONG_COMMAND_NS`.
     fn queue_idle(self: &Arc<Self>, delay_ns: u64) {
         // Effort::idle bounds this by the 16 ms idle interval. Round up so a
         // timer never changes the firmware effort word before that deadline.
         let delay_ms = delay_ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
-        let _ = workqueue::system_highpri()
-            .enqueue_delayed::<Arc<Self>, IDLE_WORK>(self.clone(), msecs_to_jiffies(delay_ms));
+        let delay = msecs_to_jiffies(delay_ms);
+        let queue = workqueue::system_highpri();
+        if delay_ns <= power::BUSY_LONG_COMMAND_NS {
+            let _ = queue.enqueue_delayed::<Arc<Self>, IDLE_WORK>(self.clone(), delay);
+        } else {
+            let _ = queue.enqueue_delayed::<Arc<Self>, EXPIRY_WORK>(self.clone(), delay);
+        }
     }
 
     fn queue_housekeeping(self: &Arc<Self>, delay_ns: u64) {
@@ -2586,6 +2610,7 @@ impl Gpu {
                 rescan_handle <- new_mutex!(None, "g17::Shared::rescan_handle"),
                 idle <- new_delayed_work!("g17::Shared::idle"),
                 housekeeping_timer <- new_delayed_work!("g17::Shared::housekeeping_timer"),
+                expiry <- new_delayed_work!("g17::Shared::expiry"),
                 governs: m5,
                 tracks_effort_wake: submits,
                 full_effort_published: AtomicBool::new(false),
@@ -3453,6 +3478,7 @@ impl Gpu {
         self.shared.disable_timer(&self.shared.poll);
         self.shared.disable_timer(&self.shared.idle);
         self.shared.disable_timer(&self.shared.housekeeping_timer);
+        self.shared.disable_timer(&self.shared.expiry);
         self.shared.disable_timer(&self.shared.governor);
         if let Some(firmware) = (*self.shared.state.lock()).as_deref_mut() {
             firmware.governor_restore();
