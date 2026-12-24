@@ -5455,6 +5455,67 @@ static void tb_test_noirq_to_idle(bool to_idle)
 }
 #endif
 
+/* A system suspend of @sw, to idle or deeper. */
+static void tb_test_clx_suspend(struct tb_switch *sw, bool to_idle)
+{
+	unsigned int flags = tb_test_noirq_pm_flags();
+
+	tb_test_noirq_to_idle(to_idle);
+	tb_switch_suspend(sw, false);
+	tb_test_noirq_set_pm_flags(flags);
+}
+
+/*
+ * A link keeps its CL states through suspend-to-idle on a host that keeps its
+ * routers awake for it (QUIRK_NO_SYSTEM_SLEEP), so there is nothing to write at
+ * the resume. It leaves them for a deeper sleep, which may take the link down,
+ * and before its routers are put to sleep.
+ */
+static void tb_test_clx_system_sleep(struct kunit *test)
+{
+	struct tb_test_clx *clx;
+	struct tb_switch *dock;
+	u32 *cs5;
+
+	if (!IS_ENABLED(CONFIG_SUSPEND))
+		kunit_skip(test, "needs CONFIG_SUSPEND");
+
+	clx = tb_test_clx_alloc(test, QUIRK_NO_SYSTEM_SLEEP);
+	cs5 = &clx->router[TB_TEST_CLX_DOCK][ROUTER_CS_5];
+	dock = clx->cm->dev;
+
+	tb_test_cm_restore(dock);
+	KUNIT_ASSERT_EQ(test, tb_test_clx_enabled(clx), TB_TEST_CLX_ENABLE);
+	clx->nlog = 0;
+
+	tb_test_clx_suspend(dock, true);
+	KUNIT_EXPECT_FALSE(test, *cs5 & ROUTER_CS_5_SLP);
+	KUNIT_EXPECT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+	tb_test_cm_restore(dock);
+	KUNIT_EXPECT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+	KUNIT_EXPECT_EQ(test, clx->nlog, 0);
+
+	tb_test_clx_suspend(dock, false);
+	KUNIT_EXPECT_FALSE(test, *cs5 & ROUTER_CS_5_SLP);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+
+	tb_test_cm_restore(dock);
+	KUNIT_ASSERT_EQ(test, tb_test_clx_enabled(clx), TB_TEST_CLX_ENABLE);
+	tb_switch_suspend(dock, true);
+	KUNIT_EXPECT_TRUE(test, *cs5 & ROUTER_CS_5_SLP);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+
+	*cs5 &= ~ROUTER_CS_5_SLP;
+	tb_test_cm_restore(dock);
+	KUNIT_ASSERT_EQ(test, tb_test_clx_enabled(clx), TB_TEST_CLX_ENABLE);
+	clx->cm->nhi.quirks = 0;
+	tb_test_clx_suspend(dock, true);
+	KUNIT_EXPECT_TRUE(test, *cs5 & ROUTER_CS_5_SLP);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+
+	put_device(&clx->cm->tb->dev);
+}
+
 static void tb_test_noirq_restore(void *data)
 {
 	struct tb_test_noirq *ctx = data;
@@ -6561,6 +6622,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_clx_host_tmu_failure),
 	KUNIT_CASE(tb_test_clx_host_tmu_lost),
 	KUNIT_CASE(tb_test_clx_host_tmu_asym),
+	KUNIT_CASE(tb_test_clx_system_sleep),
 	KUNIT_CASE(tb_test_dp_shared_rate_flap),
 	KUNIT_CASE(tb_test_dp_shared_rate_sleep),
 	KUNIT_CASE(tb_test_dp_shared_rate_retry),
