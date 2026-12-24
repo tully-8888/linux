@@ -20541,6 +20541,70 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_gating_hold() {
+        use power::{
+            IdlePower, GATING_MIN_GAP_NS as GAP, GATING_SHORT_GAPS as SHORT,
+            HEAVY_PERMILLE as HEAVY, LIGHT_BURST_NS as BURST, LIGHT_PERMILLE as LIGHT,
+        };
+        const MS: u64 = 1_000_000;
+        /* How long the hold is on over `frames` bursts of `busy` ns, one every `period` ns. */
+        fn held(p: &mut IdlePower, t: &mut u64, frames: u64, period: u64, busy: u64) -> u64 {
+            let mut on = 0;
+            for _ in 0..frames {
+                p.note_kick(*t);
+                on += if p.note_drain(*t + busy, 0) { busy } else { period.min(busy + 16 * MS) };
+                *t += period;
+            }
+            on
+        }
+        let (mut p, mut t) = (IdlePower::new(), 1_000 * MS);
+
+        /* A light 120 Hz stream lets the cores gate in every frame, a busy one in none. */
+        p.note_share(Some(120));
+        eqs!(held(&mut p, &mut t, 120, 8_333_333, MS) => 120 * MS);
+        p.note_share(Some(900));
+        eqs!(held(&mut p, &mut t, 60, 16_666_666, 15 * MS) => 60 * 16_666_666);
+
+        /* The share has to fall below one limit and to reach the other. */
+        for (share, light) in [
+            (LIGHT, false), (LIGHT - 1, true), (HEAVY - 1, true), (HEAVY, false), (LIGHT, false),
+        ] {
+            p.note_share(Some(share));
+            p.note_kick(t);
+            eqs!(p.note_drain(t + MS, 0) => light, p.end_now() => light);
+            t += 10 * MS;
+        }
+
+        /* Without a share, the length of the burst decides. A kick takes the hold back. */
+        p.note_share(None);
+        for (busy, light) in [(MS, true), (BURST - 1, true), (BURST, false), (50 * MS, false)] {
+            p.note_kick(t);
+            checks!(!p.end_now());
+            p.note_kick(t + busy / 2);
+            eqs!(p.note_drain(t + busy, 0) => light);
+            t += busy + 200 * MS;
+        }
+
+        /* Gaps too short to gate the cores stop ending the hold, until a longer one. */
+        p.note_share(Some(100));
+        let first = held(&mut p, &mut t, u64::from(SHORT), MS, MS / 10);
+        eqs!(first => u64::from(SHORT) * MS / 10);
+        eqs!(held(&mut p, &mut t, 100, MS, MS / 10) => 100 * MS);
+        t += GAP;
+        eqs!(held(&mut p, &mut t, 1, MS, MS / 10) => MS / 10);
+
+        /* A host that waits for its compute work keeps the hold for the next round. */
+        for (gap, waits, ends) in
+            [(8, 1, false), (8, 2, false), (8, 2, false), (5, 2, false), (8, 2, true)]
+        {
+            t += gap * MS;
+            p.note_kick(t);
+            t += MS;
+            eqs!(p.note_drain(t, waits) => ends);
+        }
+    }
+
+    #[test]
     fn test_idle_fl_slot_state_machine() {
         use fw::{IdleFlClaim, IdleFlEntry, IdleFlSlot, IdleFlTable};
         let (j813, j704) = (
