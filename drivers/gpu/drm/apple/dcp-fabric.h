@@ -184,10 +184,12 @@ void dcp_fabric_pmp_resume(struct apple_dcp *dcp);
 void dcp_fabric_pmp_start(struct apple_dcp *dcp);
 #if IS_ENABLED(CONFIG_KUNIT)
 int dcp_pmp_entry_request(const struct device_node *entry, bool on);
+int dcp_hdmi_hpd_value(struct apple_dcp *dcp);
 #endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
 void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
+void dcp_fabric_hdmi_replug(struct apple_dcp *dcp);
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
 bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp);
@@ -201,6 +203,12 @@ void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp);
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
 int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low);
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
+int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp);
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+bool dcp_v27_replug_deferred(struct apple_dcp *dcp);
+#else
+static inline bool dcp_v27_replug_deferred(struct apple_dcp *dcp) { return false; }
+#endif
 int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(const struct apple_dcp *dcp);

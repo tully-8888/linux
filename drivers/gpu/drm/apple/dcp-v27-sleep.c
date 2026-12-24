@@ -532,6 +532,26 @@ static bool dcp_v27_external(struct apple_dcp *dcp)
 {
 	return dcp->hw.external_processor;
 }
+
+/*
+ * A dark wake sleeps again at once, and must not light a display: one plugged into the fixed
+ * HDMI output waits for the replug that wake owes (dcp_v27_ext_replug()).
+ */
+bool dcp_v27_replug_deferred(struct apple_dcp *dcp)
+{
+	return dcp->sleep_v27 && READ_ONCE(dcp->sleep_v27->ext_dark_owed);
+}
+
+/*
+ * A display on the fixed HDMI output that is neither connected nor released for the sleep: its
+ * connect is on the way. Not one that waits for the replug of a dark wake.
+ */
+VISIBLE_IF_KUNIT bool dcp_v27_hdmi_arriving(struct apple_dcp *dcp)
+{
+	return dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi) &&
+	       !dcp_v27_replug_deferred(dcp) && dcp_fixed_hdmi_hpd_level(dcp) > 0;
+}
+
 void dcp_v27_sleep_invalidate(struct apple_dcp *dcp)
 {
 	apple_sleep_display_quiesced(dcp->dev, false);
@@ -901,15 +921,21 @@ static void dcp_v27_ext_watch_cancel(void *data)
  * The fixed HDMI output's display, released for the sleep (dcp_fabric_hdmi_sleep_release()):
  * its HPD is still high, so no edge brings it back. Set the output up again and connect it
  * from the HPD's level, as after a 13.5 restart; one unplugged during the sleep is reported
- * gone instead. A processor that stays down connects nothing. Returns whether there was one.
+ * gone instead. Nor does an edge bring back one plugged in during the sleep, whose interrupt
+ * found the processor down: with none released, that one is connected. A processor that stays
+ * down connects nothing. Returns whether a display was released.
  */
 static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
 {
-	if (!READ_ONCE(dcp->sleep_v27_hdmi))
-		return false;
+	bool released = READ_ONCE(dcp->sleep_v27_hdmi);
+
 	WRITE_ONCE(dcp->sleep_v27_hdmi, false);
 	if (down)
-		return true;
+		return released;
+	if (!released) {
+		dcp_fabric_hdmi_replug(dcp);
+		return false;
+	}
 	dcp_fabric_hdmi_reinit(dcp, "after its release for the sleep");
 	dcp_fixed_hdmi_reconnect(dcp, false);
 	return true;
@@ -920,23 +946,25 @@ static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
  * processor's own suspend or by its restart. A released display comes back the same way in
  * both cases, through the port's state applied anew.
  */
-static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
+VISIBLE_IF_KUNIT void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
-	bool hdmi;
+	bool hdmi, down;
 
 	if (!dcp_v27_external(dcp))
 		return;
 	/* A dark wake sleeps again at once: nothing is plugged for it, until a resume or the end. */
 	if (wake && pm_dark_wake()) {
 		if (s)
-			s->ext_dark_owed = true;
+			WRITE_ONCE(s->ext_dark_owed, true);
 		return;
 	}
 	if (s)
-		s->ext_dark_owed = false;
+		WRITE_ONCE(s->ext_dark_owed, false);
+	/* A step of this sleep failed, or an idle wake before it. */
+	down = (s && s->phase == V27_FAILED) || dcp_ext_idle_failed_dark(dcp);
 	dcp_fabric_sleep_done(dcp);
-	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
+	hdmi = dcp_v27_hdmi_replug(dcp, down);
 	if (s)
 		s->ext_hdmi = hdmi;
 	/*
@@ -944,7 +972,7 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	 * dropped a pending power-down with the Type-C work it disabled: down again
 	 * if no display is attached. A processor that stays down is left as it is.
 	 */
-	if (!s || s->phase != V27_FAILED)
+	if (!down)
 		dcp_fabric_hdmi_converter_idle(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
@@ -1488,7 +1516,7 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 
 static int dcp_v27_secure_idle_atomic(void *data);
 
-static bool dcp_v27_ext_dark(const struct dcp_v27_sleep *s)
+VISIBLE_IF_KUNIT bool dcp_v27_ext_dark(const struct dcp_v27_sleep *s)
 {
 	return s && (s->ext_failed_dark || s->ext_idle_dark);
 }
@@ -1745,7 +1773,6 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			cancel_delayed_work_sync(&s->ext_watch);
 		s->ext_wake = false;
 		s->ext_torn = false;
-		s->ext_dark_owed = false;
 		s->power_off = false;
 		s->soft_off = false;
 		/* Preserve closed-session bitmap for a future runtime idle wake. */
@@ -1761,7 +1788,17 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			return ret;
 		}
 		s->registered = true;
-		s->phase = V27_PREPARED;
+		/*
+		 * A display plugged in since the check above may have started the processor.
+		 * From this phase on, dcp_ext_idle_wake() refuses to.
+		 */
+		scoped_guard(mutex, &dcp->ext_idle_lock) {
+			if (idle_dark && !dcp_v27_ext_idle_dark_locked(dcp)) {
+				s->ext_idle_dark = false;
+				return dcp_v27_refuse(dcp, "started again for a display");
+			}
+			s->phase = V27_PREPARED;
+		}
 		apple_sleep_v27_prepared(dcp->dev, true);
 		apple_sleep_display_quiesced(dcp->dev, true);
 		dcp_v27_step(s, idle_dark ? "idle-dark" : "dark", 0);
@@ -1819,9 +1856,8 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			return dcp_v27_refuse(dcp, "a DPTX port still connected");
 	if (dcp_v27_external(dcp) && READ_ONCE(dcp->active_typec_route))
 		return dcp_v27_refuse(dcp, "a display route still active");
-	if (dcp_v27_external(dcp) && (READ_ONCE(dcp->typec_cable_connected) ||
-	    (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi) &&
-	     gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
+	if (dcp_v27_external(dcp) &&
+	    (READ_ONCE(dcp->typec_cable_connected) || dcp_v27_hdmi_arriving(dcp)))
 		return dcp_v27_refuse(dcp, "a cable still connected");
 	if (dcp_v27_external(dcp) && dcp->crtc) {
 		/* The saved copy is the duplicated state's new state; its old
@@ -2022,6 +2058,8 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_sleep_restart, dcp);
+
 	if (dcp_v27_ext_dark(s)) {
 		s->ext_failed_dark = false;
 		s->ext_idle_dark = false;
@@ -2075,18 +2113,17 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 
 int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 {
-	bool dark = dcp_v27_ext_dark(dcp->sleep_v27);
-	bool idle_dark = dcp->sleep_v27 && dcp->sleep_v27->ext_idle_dark;
-	int ret = dcp_v27_sleep_restart(dcp);
+	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	int ret;
 
-	if (dark) {
-		if (!ret && idle_dark && !pm_dark_wake() && dcp->hdmi_hpd_irq) {
-			dcp_fabric_hdmi_resume(dcp);
-			dcp_fabric_hdmi_converter_idle(dcp);
-		}
-		return ret;
-	}
-	/* Also when the restart failed: the port can go to another pipeline. */
+	/* Before the restart: a plug's interrupt can connect as soon as the processor is live. */
+	if (s && dcp_v27_external(dcp) && pm_dark_wake())
+		WRITE_ONCE(s->ext_dark_owed, true);
+	ret = dcp_v27_sleep_restart(dcp);
+	/*
+	 * Also when the restart failed: the port can go to another pipeline. And for one that
+	 * was off before the sleep: a plug during it was refused, and starts it now.
+	 */
 	dcp_v27_ext_replug(dcp, !ret);
 	if (!ret && dcp_ext_idle_capable(dcp))
 		dcp_ext_idle_kick(dcp);
@@ -2662,6 +2699,8 @@ int dcp_v27_ext_idle_wake(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_idle_wake, dcp);
 
 	if (!s || !dcp->s2r_dcp_dart || !dcp->s2r_disp_dart)
 		return -ENODEV;

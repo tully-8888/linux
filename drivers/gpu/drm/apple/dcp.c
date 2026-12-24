@@ -4278,6 +4278,7 @@ int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 	bool cold = false;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect_report, dcp, port, released_low);
 	if (released_low)
 		*released_low = false;
 	ret = dcp_ext_idle_wake(dcp);
@@ -7021,7 +7022,7 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
 	.sample = dcp_resume_sample,
 };
 
-static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
+int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_fixed_hdmi_hpd_level, dcp);
 	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
@@ -15675,6 +15676,9 @@ static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
 	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON) {
+		/* Registered as powered off for a firmware sleep: off until that is over. */
+		if (dcp_v27_sleep_active(dcp))
+			return -ESHUTDOWN;
 		ret = dcp_ext_idle_wake_locked(dcp);
 		if (ret)
 			return ret;

@@ -1669,7 +1669,7 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
  * System sleep, hibernation freeze, and driver unbind restore the request
  * before handing control back to the platform or firmware.
  */
-static int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
+VISIBLE_IF_KUNIT int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_hpd_value, dcp);
 	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
@@ -6655,6 +6655,7 @@ void dcp_fabric_sleep_done(struct apple_dcp *dcp)
 {
 	unsigned int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_sleep_done, dcp);
 	guard(mutex)(&dcp_typec_fabric_lock);
 	for (i = 0; i < dcp->nr_typec_routes; i++) {
 		struct apple_dcp_typec_port *port = dcp->typec_routes[i].port;
@@ -6814,6 +6815,8 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 	bool was_connected, hpd_dropped;
 	int ret;
 
+	if (dcp_v27_replug_deferred(dcp))
+		return false;
 	ret = dcp_fabric_pmp_assert(dcp, "HDMI connect");
 	if (ret) {
 		dcp_hdmi_connect_failed(dcp, ret);
@@ -7084,6 +7087,22 @@ void dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 	if (!ret)
 		ret = dcp_dptx_connect(dcp, 0);
 	dcp_hdmi_connect_failed(dcp, ret);
+}
+
+/*
+ * The end of a firmware sleep that released no HDMI display: one plugged in while the
+ * processor was down had its interrupt's connect refused, and its HPD stays high, so no edge
+ * connects it again. Connect it as that interrupt would have.
+ */
+void dcp_fabric_hdmi_replug(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->hdmi_hpd || dcp->active_typec_route || READ_ONCE(dcp->hdmi_yielded) ||
+	    READ_ONCE(dcp->crashed) || READ_ONCE(dcp->dptxport[0].connected) ||
+	    dcp_hdmi_hpd_value(dcp) <= 0)
+		return;
+	dev_info(dcp->dev, "HDMI display plugged in since the sleep began: connecting it\n");
+	dcp_hdmi_connect_fixed(dcp);
 }
 
 static const struct dcp_fabric_hdmi_ops dcp_hdmi_ops = {

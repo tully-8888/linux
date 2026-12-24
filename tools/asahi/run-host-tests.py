@@ -1006,7 +1006,9 @@ ASAHI_TESTS = {
     'dcp-hdmi-sleep-release-tests.py': [([], PASS)]
         + mutations('--mutation', ('ignore-route', 'ignore-connected', 'no-mark-on-error', 'no-release-on-refusal',
                                      'no-fabric-lock', 'no-reconnect', 'no-reinit',
-                                     'keep-mark', 'connect-when-down'), []),
+                                     'keep-mark', 'connect-when-down', 'miss-plug',
+                                     'plug-no-fabric-lock', 'plug-connected', 'plug-route',
+                                     'plug-yielded', 'plug-hpd-error'), []),
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
                                      'suspend-ignore-borrowed', 'no-fabric',

@@ -8,9 +8,11 @@ connected. A display on a USB-C port is released before the sleep
 dcp_fabric_hdmi_sleep_release() (the link and HPD toward the firmware, under
 the fabric lock), and dcp_v27_hdmi_replug() sets the output up and connects it
 again from the HPD level at the sleep's end, because the HPD of an attached
-HDMI display stays high and no edge comes.
+HDMI display stays high and no edge comes. For the same reason it connects a
+display plugged in during the sleep (dcp_fabric_hdmi_replug()), whose interrupt
+found the processor down.
 
-The fixture builds both functions from drivers/gpu/drm/apple against a small
+The fixture builds these functions from drivers/gpu/drm/apple against a small
 model and checks what is released, what is marked and what is connected again.
 
 --mutation names a change to the production functions that the matrix must
@@ -30,7 +32,7 @@ V27 = "drivers/gpu/drm/apple/dcp-v27-sleep.c"
 
 MUTATIONS = {
     # Release a USB-C route's display here too (it is dcp_fabric_sleep_release()'s).
-    "ignore-route": ("dcp->hdmi_hpd || dcp->active_typec_route ||", "dcp->hdmi_hpd ||"),
+    "ignore-route": ("dcp->hdmi_hpd || dcp->active_typec_route ||\n", "dcp->hdmi_hpd ||\n"),
     # Release an output that drives no display.
     "ignore-connected": ("dcp->active_typec_route ||\n\t    !READ_ONCE(dcp->dptxport[0].connected))",
                          "dcp->active_typec_route)"),
@@ -49,7 +51,21 @@ MUTATIONS = {
     # Keep the mark after the replug (the next sleep skips the HPD check for nothing).
     "keep-mark": ("\tWRITE_ONCE(dcp->sleep_v27_hdmi, false);\n\tif (down)", "\tif (down)"),
     # Connect on a processor that stays down.
-    "connect-when-down": ("\tif (down)\n\t\treturn true;\n", ""),
+    "connect-when-down": ("\tif (down)\n\t\treturn released;\n", ""),
+    # Leave a display plugged in during the sleep dark.
+    "miss-plug": ("\t\tdcp_fabric_hdmi_replug(dcp);\n", ""),
+    # Connect it without the fabric lock.
+    "plug-no-fabric-lock": ("\tguard(mutex)(&dcp_typec_fabric_lock);\n\tif (!dcp->hdmi_hpd ||",
+                            "\tif (!dcp->hdmi_hpd ||"),
+    # Connect one that is connected already.
+    "plug-connected": (" || READ_ONCE(dcp->dptxport[0].connected) ||\n\t    dcp_hdmi_hpd_value",
+                       " ||\n\t    dcp_hdmi_hpd_value"),
+    # Take the pipeline from a USB-C display that has it, or that the HDMI one yielded to.
+    "plug-route": ("dcp->active_typec_route || READ_ONCE(dcp->hdmi_yielded)",
+                   "READ_ONCE(dcp->hdmi_yielded)"),
+    "plug-yielded": (" || READ_ONCE(dcp->hdmi_yielded) ||", " ||"),
+    # Take a failed HPD read for a display.
+    "plug-hpd-error": ("dcp_hdmi_hpd_value(dcp) <= 0", "dcp_hdmi_hpd_value(dcp) == 0"),
 }
 
 HARNESS = r'''
@@ -90,10 +106,12 @@ struct apple_dcp {
 	struct apple_dcp_typec_route *active_typec_route;
 	struct dptx_port dptxport[2];
 	bool sleep_v27_hdmi;
+	bool hdmi_yielded, crashed;
 };
 static struct apple_dcp *the_dcp;
 static struct platform_device *to_platform_device(struct device *dev) { (void)dev; return &the_dcp->pdev; }
 #define dev_warn(dev, ...) ((void)(dev), printf(__VA_ARGS__))
+#define dev_info dev_warn
 static int disconnects, disconnect_ret, releases, release_ret, reinits, reconnects, order, reinit_at, reconnect_at;
 static bool locked_at_disconnect, locked_at_release;
 static int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
@@ -138,6 +156,18 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 		announced_disconnected = false;
 	}
 }
+static int plugs;
+static bool locked_at_plug;
+static int dcp_hdmi_hpd_value(struct apple_dcp *dcp) { return dcp->hdmi_hpd->level; }
+static bool dcp_hdmi_connect_fixed(void *ctx)
+{
+	struct apple_dcp *dcp = ctx;
+
+	plugs++;
+	locked_at_plug = dcp_typec_fabric_lock;
+	dcp->dptxport[0].connected = true;
+	return false;
+}
 @@FUNCS@@
 int main(void)
 {
@@ -151,7 +181,7 @@ int main(void)
 
 #define RESET() do { d = (struct apple_dcp){ .dev = &dev, .fixed_phy = &phy, .hdmi_hpd = &hpd }; \
 	d.dptxport[0].connected = true; hpd.level = 1; the_dcp = &d; disconnects = reinits = reconnects = 0; \
-	disconnect_ret = release_ret = releases = 0; announced_disconnected = false; order = reinit_at = reconnect_at = 0; locked_at_disconnect = locked_at_release = false; \
+	disconnect_ret = release_ret = releases = plugs = 0; announced_disconnected = locked_at_plug = false; order = reinit_at = reconnect_at = 0; locked_at_disconnect = locked_at_release = false; \
 	ms[0] = ms[1] = -1; } while (0)
 #define CHECK(name, cond) do { if (!(cond)) { printf("FAIL line %d %s\n", __LINE__, name); fail++; } \
 	else printf("ok %s\n", name); } while (0)
@@ -203,9 +233,29 @@ int main(void)
 	/* The processor stays down: nothing connected, mark cleared. */
 	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms); ret = dcp_v27_hdmi_replug(&d, true);
 	CHECK("down: nothing connected", ret == 1 && reinits == 0 && reconnects == 0 && !d.sleep_v27_hdmi);
-	/* Nothing released: the replug does nothing (a USB-C display's sleep end). */
+	/* Nothing released, and still connected: the replug does nothing. */
 	RESET(); ret = dcp_v27_hdmi_replug(&d, false);
-	CHECK("no release, no replug", ret == 0 && reinits == 0 && reconnects == 0);
+	CHECK("no release, no replug", ret == 0 && reinits == 0 && reconnects == 0 && plugs == 0);
+	/* Plugged in during the sleep: connected as its interrupt would have, under the lock. */
+#define PLUGGED() do { RESET(); d.dptxport[0].connected = false; } while (0)
+	PLUGGED(); ret = dcp_v27_hdmi_replug(&d, false);
+	CHECK("plug in sleep: connected", ret == 0 && plugs == 1 && d.dptxport[0].connected);
+	CHECK("plug in sleep: under the fabric lock", locked_at_plug && !dcp_typec_fabric_lock);
+	CHECK("plug in sleep: no release's reconnect", reinits == 0 && reconnects == 0);
+	PLUGGED(); ret = dcp_v27_hdmi_replug(&d, true);
+	CHECK("plug in sleep, down: nothing connected", ret == 0 && plugs == 0);
+	PLUGGED(); d.crashed = true; dcp_v27_hdmi_replug(&d, false);
+	CHECK("plug in sleep, crashed: nothing connected", plugs == 0);
+	PLUGGED(); hpd.level = 0; dcp_v27_hdmi_replug(&d, false);
+	CHECK("nothing plugged in", plugs == 0);
+	PLUGGED(); hpd.level = -5; dcp_v27_hdmi_replug(&d, false);
+	CHECK("HPD not readable: nothing connected", plugs == 0);
+	PLUGGED(); d.hdmi_yielded = true; dcp_v27_hdmi_replug(&d, false);
+	CHECK("yielded to a usb-c display: nothing connected", plugs == 0);
+	PLUGGED(); d.active_typec_route = &route; dcp_v27_hdmi_replug(&d, false);
+	CHECK("pipeline lent to usb-c: nothing connected", plugs == 0);
+	PLUGGED(); d.hdmi_hpd = NULL; dcp_v27_hdmi_replug(&d, false);
+	CHECK("no hdmi hpd: nothing connected", plugs == 0);
 	/* A second replug after the first (wake after a refused attempt) does nothing. */
 	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms); dcp_v27_hdmi_replug(&d, false);
 	ret = dcp_v27_hdmi_replug(&d, false);
@@ -226,6 +276,7 @@ def extract(path, ret, name):
 
 def run(mutation):
     funcs = (extract(FABRIC, "int", "dcp_fabric_hdmi_sleep_release") + "\n" +
+             extract(FABRIC, "void", "dcp_fabric_hdmi_replug") + "\n" +
              extract(V27, "bool", "dcp_v27_hdmi_replug"))
     if mutation:
         old, new = MUTATIONS[mutation]

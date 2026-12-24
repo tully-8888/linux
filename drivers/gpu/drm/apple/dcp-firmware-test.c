@@ -1049,6 +1049,14 @@ static int dcp_test_v27_sleep_register_stub(struct apple_dcp *dcp,
 	return 0;
 }
 
+static int dcp_test_v27_sleep_register_plug_stub(struct apple_dcp *dcp,
+						 struct dcp_v27_sleep *s)
+{
+	guard(mutex)(&dcp->ext_idle_lock);
+	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_ON);
+	return 0;
+}
+
 static void dcp_test_clear_of_node(void *data)
 {
 	struct device *dev = data;
@@ -1370,10 +1378,15 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
 				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
+		/* A plug during the sleep does not start it. */
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(v27_dcp), -ESHUTDOWN);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_check(v27_dcp->sleep_v27, true), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, true), 0);
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(v27_dcp), -ESHUTDOWN);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
 		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
 		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_idle_dark);
@@ -1393,9 +1406,216 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
 		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
 				GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0));
+
+		/* One started by a plug before the sleep had it registered refuses the sleep. */
+		kunit_activate_static_stub(test, dcp_v27_sleep_register,
+					   dcp_test_v27_sleep_register_plug_stub);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), -EBUSY);
+		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
+		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_idle_dark);
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(v27_dcp), 0);
 	}
 #endif
 }
+
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+static int dcp_test_hdmi_hpd;
+static unsigned int dcp_test_hdmi_connects, dcp_test_ports_let_go;
+
+static int dcp_test_hdmi_hpd_level(struct apple_dcp *dcp)
+{
+	return dcp_test_hdmi_hpd;
+}
+
+/* As dcp_dptx_connect_report(): the processor first, then the display. */
+static int dcp_test_hdmi_connect(struct apple_dcp *dcp, u32 port, bool *released_low)
+{
+	int ret = dcp_ext_idle_wake(dcp);
+
+	if (ret)
+		return ret;
+	dcp_test_hdmi_connects++;
+	dcp->dptxport[port].connected = true;
+	return 0;
+}
+
+static void dcp_test_sleep_done(struct apple_dcp *dcp)
+{
+	dcp_test_ports_let_go++;
+}
+
+static int dcp_test_v27_ext_idle_wake(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+static int dcp_test_v27_sleep_register_refused(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	return -EBUSY;
+}
+
+/* The restart, and a plug's interrupt as soon as the processor is live again. */
+static int dcp_test_v27_sleep_restart_plug(struct apple_dcp *dcp)
+{
+	int ret;
+
+	kunit_deactivate_static_stub(kunit_get_current_test(), dcp_v27_sleep_restart);
+	ret = dcp_v27_sleep_restart(dcp);
+	dcp_dp2hdmi_hpd(0, dcp);
+	return ret;
+}
+
+static void dcp_test_pm_clear_flags(void *data)
+{
+	pm_suspend_clear_flags();
+}
+
+/*
+ * Registers @dcp for a sleep, with nothing plugged in: powered off before it, by the idle
+ * timer or by a failed wake.
+ */
+static void dcp_test_v27_sleep_off(struct kunit *test, struct apple_dcp *dcp, bool failed)
+{
+	dcp->ext_idle_state = failed ? DCP_EXT_IDLE_FAILED : DCP_EXT_IDLE_OFF;
+	dcp->ext_idle_v27 = true;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->s2r_fw_down = true;
+	dcp->crashed = failed;
+	dcp->dptxport[0].connected = false;
+	dcp_test_hdmi_hpd = 0;
+	dcp_test_hdmi_connects = 0;
+	dcp_test_ports_let_go = 0;
+	pm_suspend_clear_flags();
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_v27_ext_dark(dcp->sleep_v27));
+}
+
+/*
+ * A display plugged into the fixed HDMI output of a processor registered as powered off for a
+ * sleep: its interrupt may not start the processor, and as HPD stays high no other one comes.
+ * The end of the sleep connects it. A dark wake doesn't: it is left to the end of the next
+ * sleep, which it doesn't refuse, or to that of the dark wake.
+ */
+static void dcp_v27_sleep_hdmi_plug(struct kunit *test)
+{
+	static const char compat[] = "apple,t6050-dcpext";
+	struct property props[] = {
+		{ .name = "compatible", .length = sizeof(compat), .value = (void *)compat },
+	};
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = props,
+	};
+	struct device *dev = kunit_device_register(test, "dcp-v27-hdmi-plug-test");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dev->of_node = &node;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_clear_of_node, dev), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_pm_clear_flags, NULL), 0);
+	dcp->dev = dev;
+	dcp->hw.external_processor = true;
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, dcp), 0);
+	kunit_activate_static_stub(test, dcp_v27_sleep_register, dcp_test_v27_sleep_register_stub);
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_wake, dcp_test_v27_ext_idle_wake);
+	kunit_activate_static_stub(test, dcp_dptx_connect_report, dcp_test_hdmi_connect);
+	kunit_activate_static_stub(test, dcp_fabric_sleep_done, dcp_test_sleep_done);
+	kunit_activate_static_stub(test, dcp_hdmi_hpd_value, dcp_test_hdmi_hpd_level);
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level, dcp_test_hdmi_hpd_level);
+
+	/* Nothing plugged in: it stays off, and the Type-C ports take their state again. */
+	dcp_test_v27_sleep_off(test, dcp, false);
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 0U);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	KUNIT_EXPECT_EQ(test, dcp_test_ports_let_go, 1U);
+
+	/* A plug during the sleep, its interrupt over before the resume. */
+	dcp_test_v27_sleep_off(test, dcp, false);
+	dcp_test_hdmi_hpd = 1;
+	dcp_dp2hdmi_hpd(0, dcp);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_ON);
+
+	/*
+	 * A dark wake connects neither that one nor, from its interrupt, one plugged in during
+	 * the resume or after it.
+	 */
+	dcp_test_v27_sleep_off(test, dcp, false);
+	dcp_test_hdmi_hpd = 1;
+	pm_set_dark_wake();
+	kunit_activate_static_stub(test, dcp_v27_sleep_restart, dcp_test_v27_sleep_restart_plug);
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(dcp));
+	dcp_dp2hdmi_hpd(0, dcp);
+	dcp_v27_dark_replug_owed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 0U);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	KUNIT_EXPECT_EQ(test, dcp_test_ports_let_go, 0U);
+	/* The next sleep isn't refused for it. The full wake after that one connects it. */
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_FALSE(test, dcp_v27_hdmi_arriving(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+
+	/* A dark wake that isn't followed by a sleep connects it at its end, once. */
+	dcp_test_v27_sleep_off(test, dcp, false);
+	dcp_test_hdmi_hpd = 1;
+	pm_set_dark_wake();
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	pm_suspend_clear_flags();
+	dcp_v27_dark_replug_owed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+	dcp_v27_dark_replug_owed(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+
+	/* So does one whose next sleep this processor refuses. */
+	dcp_test_v27_sleep_off(test, dcp, false);
+	dcp_test_hdmi_hpd = 1;
+	pm_set_dark_wake();
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	pm_suspend_clear_flags();
+	kunit_activate_static_stub(test, dcp_v27_sleep_register,
+				   dcp_test_v27_sleep_register_refused);
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+	kunit_activate_static_stub(test, dcp_v27_sleep_register, dcp_test_v27_sleep_register_stub);
+
+	/* One that an idle wake left unusable stays off. Its Type-C ports are let go. */
+	dcp_test_v27_sleep_off(test, dcp, true);
+	dcp_test_hdmi_hpd = 1;
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_test_ports_let_go, 1U);
+
+	/* One that ran before the sleep misses a plug in the same way. */
+	dcp->ext_idle_state = DCP_EXT_IDLE_ON;
+	dcp->crashed = false;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_hdmi_arriving(dcp));
+	dcp->hdmi_yielded = true;
+	dcp_v27_ext_replug(dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 0U);
+	dcp->hdmi_yielded = false;
+	dcp_v27_ext_replug(dcp, true);
+	dcp_v27_ext_replug(dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+}
+#endif
 
 struct dcp_test_legacy_wake_ctx {
 	struct apple_dcp dcp;
@@ -2400,6 +2620,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
 	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	KUNIT_CASE(dcp_v27_sleep_hdmi_plug),
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
 #endif
