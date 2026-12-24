@@ -47,7 +47,7 @@ struct platform_device {struct {struct device_node *of_node;} dev;};
 static struct platform_device pdev;
 struct module; struct cpumask {int count;};
 struct cpuidle_device; struct cpuidle_driver;
-struct cpuidle_device {int cpu; ktime_t next_hrtimer; struct cpuidle_state_usage states_usage[10];};
+struct cpuidle_device {int cpu; ktime_t next_hrtimer; u64 last_residency_ns; bool poll_time_limit; struct cpuidle_state_usage states_usage[10];};
 static struct cpumask possible={6}; static const struct cpumask *cpu_possible_mask=&possible;
 static struct cpuidle_device cpuidle_dev[6];
 static int current, irq[6], warnings, wfi, deep, pm, pm_fail, reg_fail=-1, drv_fail;
@@ -117,8 +117,49 @@ static const struct apple_cpuidle_park_ops *apple_park_ops;
 static int park_enter, park_exit, park_cookie, wfi_rcu, wfi_irq;
 static bool park_take=true;
 static s64 cpuidle_governor_latency_req(unsigned int cpu){(void)cpu;return 123000;}
+/* The wait in WFE: each clock read takes 1 us, and wfe() ends one WFE. */
+#define USEC_PER_SEC 1000000
+#define __read_mostly
+#define DEFINE_PER_CPU(type,name) type name
+#define raw_cpu_read(v) (v)
+#define raw_cpu_write(v,x) ((v)=(x))
+#define module_param(name,type,perm)
+#define MODULE_PARM_DESC(name,text)
+#define FIELD_PREP(mask,v) ((unsigned)(v)*((mask)&-(mask)))
+#define clamp(v,lo,hi) ((v)<(lo)?(lo):(v)>(hi)?(hi):(v))
+#define strscpy(d,s) ((void)snprintf(d,sizeof(d),"%s",s))
+#define ARCH_TIMER_VIRT_EVT_EN (1<<2)
+#define ARCH_TIMER_EVT_TRIGGER_MASK (0xF<<4)
+#define ARCH_TIMER_EVT_INTERVAL_SCALE (1<<17)
+#define _TIF_NEED_RESCHED 1UL
+#define TIF_POLLING 2UL
+#define CNTKCTL 0x200d2U
+typedef uint32_t u32;
+static struct thread_info {unsigned long flags;} thread;
+static struct {unsigned long irqs_sum;} kstat;
+static u32 cntkctl=CNTKCTL;
+static int wfes, irq_at, resched_at, wfe_rcu;
+static u64 poll_ns;
+static struct thread_info *current_thread_info(void){return &thread;}
+static int ilog2(u64 v){return 63-__builtin_clzll(v);}
+static u32 arch_timer_get_rate(void){return 24000000;}
+static u32 arch_timer_get_cntkctl(void){return cntkctl;}
+static void arch_timer_set_cntkctl(u32 v){check(irq[current]);cntkctl=v;}
+static void raw_local_irq_enable(void){irq[current]=0;}
+static bool current_set_polling_and_test(void){thread.flags|=TIF_POLLING;return thread.flags&_TIF_NEED_RESCHED;}
+static bool current_clr_polling_and_test(void){thread.flags&=~TIF_POLLING;return thread.flags&_TIF_NEED_RESCHED;}
+static u64 cpuidle_poll_time(struct cpuidle_driver *drv,struct cpuidle_device *dev){(void)drv;(void)dev;return poll_ns;}
+static void __cmpwait_relaxed(unsigned long *flags,unsigned long val);
 '''
 MAIN = r'''
+/* Interrupts are on, RCU is not watching, other CPUs see the polling flag, and the timer's events end the WFE. */
+static void __cmpwait_relaxed(unsigned long *flags,unsigned long val){
+    check(!irq[current]&&rcu[current]==wfe_rcu&&*flags==val&&(val&TIF_POLLING)&&!(val&_TIF_NEED_RESCHED));
+    check(cntkctl==((CNTKCTL&~(ARCH_TIMER_EVT_TRIGGER_MASK|ARCH_TIMER_EVT_INTERVAL_SCALE))|apple_wfe_events));
+    wfes++;
+    if(wfes==irq_at)kstat.irqs_sum++;
+    if(wfes==resched_at)thread.flags|=_TIF_NEED_RESCHED;
+}
 static int cpuidle_register_driver(struct cpuidle_driver *drv){if(drv_fail)return -5;__cpuidle_driver_init(drv);return 0;}
 static void cpu_do_idle(void){
     check(irq[current]);wfi++;wfi_rcu=rcu[current];wfi_irq=irq[current];
@@ -142,9 +183,71 @@ static void reset(const char *m){
     fanout=faulty_irq=0;
     apple_park_ops=NULL;park_enter=park_exit=wfi_rcu=wfi_irq=0;park_take=true;
     sync_mask=NULL;sync_calls=sync_wait=0;
+    apple_wait_ns=0;thread.flags=0;wfes=irq_at=resched_at=0;wfe_rcu=1;
+}
+/* What every end of a wait leaves behind. */
+static void awake_done(void){
+    check(irq[0]&&rcu[0]==0&&cntkctl==CNTKCTL&&!(thread.flags&TIF_POLLING));
+}
+/* M4 and later wait awake before the WFI that power-gates the core. */
+static void awake(void){
+    static const u64 grow[]={10000,20000,40000,80000,100000,100000}, shrink[]={50000,25000,12500,6250,0,0};
+    struct cpuidle_device *dev=&cpuidle_dev[0];
+    struct cpuidle_state *s=apple_idle_driver.states;
+    int n;
+    wait_awake=true;
+    reset("apple,t6050");check(!apple_cpuidle_probe(&pdev));
+    check(apple_idle_driver.state_count==2);
+    /* Bit 6 of a 24 MHz counter rises every 5.3 us. */
+    check(apple_wfe_events==(ARCH_TIMER_VIRT_EVT_EN|6<<4));
+    check(s[0].enter==apple_enter_wfe&&s[0].flags==CPUIDLE_FLAG_POLLING&&!strcmp(s[0].name,"WFE"));
+    check(s[0].exit_latency_ns==0&&s[0].target_residency_ns==0);
+    check(s[1].enter==apple_enter_wfi_park&&s[1].enter_s2idle==apple_enter_wfi_rcu);
+    check(s[1].flags==CPUIDLE_FLAG_RCU_IDLE&&!strcmp(s[1].name,"WFI"));
+    check(s[1].exit_latency_ns==3000&&s[1].target_residency_ns==5000);
+    /* Suspend to idle takes index 1 and does not wait. */
+    check(cpuidle_enter_s2idle(&apple_idle_driver,dev,2999)==0&&wfi==0);
+    check(cpuidle_enter_s2idle(&apple_idle_driver,dev,3000)==1&&wfi==1&&wfes==0);
+    check(local_suspend==1&&local_resume==1&&tick_freeze_depth==0&&!frozen&&rcu[0]==0&&cntkctl==CNTKCTL);
+    /* The wait grows while idle periods are short. Then the hooks run around the WFI. */
+    reset("apple,t6050");apple_cpuidle_probe(&pdev);apple_park_ops=&mock_park_ops;dev->next_hrtimer=777;
+    for(int i=0;i<6;i++){
+        u64 start=clock_ns;
+        n=wfes;dev->last_residency_ns=99999;
+        check(s[1].enter(dev,&apple_idle_driver,1)==1);
+        check(apple_wait_ns==grow[i]&&clock_ns-start>=grow[i]&&clock_ns-start<=grow[i]+2000&&wfes>n);
+        check(wfi==i+1&&park_enter==i+1&&park_exit==i+1&&wfi_rcu==1&&wfi_irq==1);awake_done();
+    }
+    /* It shrinks to nothing while they are long. */
+    for(int i=0;i<6;i++){
+        n=wfes;dev->last_residency_ns=100000;
+        check(s[1].enter(dev,&apple_idle_driver,1)==1);
+        check(apple_wait_ns==shrink[i]&&(wfes>n)==(shrink[i]>0)&&wfi==i+7&&park_exit==i+7);awake_done();
+    }
+    /* An interrupt, or work from another CPU, ends it: back to the idle loop without the WFI. */
+    for(int i=0;i<2;i++){
+        reset("apple,t6050");apple_cpuidle_probe(&pdev);apple_park_ops=&mock_park_ops;
+        if(i)resched_at=3;else irq_at=3;
+        check(s[1].enter(dev,&apple_idle_driver,1)==1);
+        check(wfes==3&&wfi==0&&park_enter==0);awake_done();
+    }
+    /* Work that was there before the wait. */
+    reset("apple,t6050");apple_cpuidle_probe(&pdev);thread.flags=_TIF_NEED_RESCHED;
+    check(s[1].enter(dev,&apple_idle_driver,1)==1&&wfes==0&&wfi==0);awake_done();
+    /* Index 0 only waits, and tells the governor whether the time limit ended it. The core leaves RCU for it. */
+    reset("apple,t6050");apple_cpuidle_probe(&pdev);wfe_rcu=0;poll_ns=7000;
+    check(s[0].enter(dev,&apple_idle_driver,0)==0&&wfes>0&&wfi==0&&dev->poll_time_limit);awake_done();
+    irq_at=wfes+1;
+    check(s[0].enter(dev,&apple_idle_driver,0)==0&&wfes==irq_at&&wfi==0&&!dev->poll_time_limit);awake_done();
+    /* Switched off later: straight to the WFI. */
+    reset("apple,t6050");apple_cpuidle_probe(&pdev);wait_awake=false;
+    check(s[1].enter(dev,&apple_idle_driver,1)==1&&wfes==0&&wfi==1);awake_done();
 }
 int main(void){
     original=apple_idle_driver;
+    awake();
+    /* Everything below is the driver without the wait: the states from before it. */
+    wait_awake=false;
     reset("apple,t8140");check(!apple_cpuidle_probe(&pdev));
     check(apple_idle_driver.cpumask==cpu_possible_mask);check(!apple_idle_driver.bctimer);
     for(int i=0;i<6;i++)check(registered[i]&&cpuidle_dev[i].cpu==i);
@@ -273,6 +376,7 @@ def s2idle(root):
     text += '\n' + function(driver, '__cpuidle_driver_init') + function(core, 'cpuidle_register')
     text += apple[apple.index('enum idle_state {'):apple.index('asm(')]
     text += function(apple, 'apple_enter_wfi') + function(apple, 'apple_enter_wfi_rcu')
+    text += apple[apple.index('#define APPLE_WAIT_MIN_NS'):apple.index('/*\n * Cluster parking hooks')]
     text += function(apple, 'apple_enter_wfi_park') + function(apple, 'apple_enter_idle')
     text += function(apple, 'apple_cpuidle_park_nop') + function(apple, 'apple_cpuidle_park_sync')
     text += apple[apple.index('static struct cpuidle_driver apple_idle_driver ='):apple.index('static int apple_cpuidle_probe')]
