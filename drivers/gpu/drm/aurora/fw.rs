@@ -5617,6 +5617,9 @@ pub(crate) struct Firmware {
     clpc_set_lock: Mutex<()>,
     #[pin]
     m5_effort: SpinLockIrq<power::M5Effort>,
+    /// A leaf lock, also taken in the completion interrupt.
+    #[pin]
+    idle_power: SpinLockIrq<power::IdlePower>,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
@@ -6383,6 +6386,7 @@ impl Firmware {
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
+                idle_power <- new_spinlock_irq!(power::IdlePower::new()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -8000,7 +8004,7 @@ impl Firmware {
             self.maybe_clear_pmp_gpu_busy();
             self.sksm_clpc_busy_drained();
         }
-        if retired != 0 { self.note_m5_busy(); }
+        if retired != 0 { self.note_m5_busy(drained); }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
     }
 
@@ -9212,14 +9216,22 @@ impl Firmware {
             self.sksm_clpc_busy_drained();
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
-        self.note_m5_busy();
+        self.note_m5_busy(drained);
         retired
     }
 
-    fn note_m5_busy(&self) {
+    fn note_m5_busy(&self, drained: bool) {
         if self.m5_gating_held.load(Ordering::Relaxed) {
             self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
-            shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+            let end_hold = drained && {
+                let (_, compute_waits) = shim::out_compute_waiters();
+                self.idle_power.lock().note_drain(crate::fence::now_ns(), compute_waits)
+            };
+            if end_hold {
+                shim::delayed_work_mod(self.m5_idle_work(), 0);
+            } else {
+                shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+            }
         }
         self.note_m5_thermal_activity();
     }
@@ -9274,6 +9286,10 @@ impl Firmware {
 
     fn apply_classic_clpc_busy(&self, action: Option<power::ClpcBusyAction>) {
         let Some(action) = action else { return; };
+        self.idle_power.lock().note_share(match action {
+            power::ClpcBusyAction::Set(permille) => Some(permille),
+            _ => None,
+        });
         if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         self.clpc_poking.fetch_add(1, Ordering::SeqCst);
         let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
@@ -9643,8 +9659,13 @@ impl Firmware {
         let _tx = self.sksm_tx.lock();
         if self.shutdown_done.load(Ordering::Acquire)
             || !self.m5_gating_held.load(Ordering::Acquire) { return; }
+        let in_flight = self.any_work_in_flight();
+        if !in_flight && self.idle_power.lock().end_now() {
+            self.release_m5_gating_hold();
+            return;
+        }
         match m5_gating_idle_action(
-            self.any_work_in_flight(), shim::timer_counter(),
+            in_flight, shim::timer_counter(),
             self.m5_last_busy.load(Ordering::Relaxed), shim::timer_freq(),
         ) {
             M5GatingIdleAction::Rearm(delay) => {
@@ -9654,6 +9675,11 @@ impl Firmware {
             }
             M5GatingIdleAction::Release => self.release_m5_gating_hold(),
         }
+    }
+
+    /// Caller holds `sksm_tx` and rings the GPU for new work next.
+    fn note_m5_kick(&self) {
+        self.idle_power.lock().note_kick(crate::fence::now_ns());
     }
 
     fn any_work_in_flight(&self) -> bool {
@@ -10518,6 +10544,7 @@ impl Firmware {
                     wr64(0x21068, low);
                 }
                 if advance {
+                    self.note_m5_kick();
                     self.m5_ksm_advance_locked(qid);
                     if !already_held {
                         self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
@@ -11088,6 +11115,7 @@ impl Firmware {
             let _tx = self.sksm_tx.lock();
             // SAFETY: bounds checked above.
             unsafe {
+                self.note_m5_kick();
                 let newly_held = !self.hold_m5_gating_locked(true);
                 let wr64 = |off: usize, val: u64| {
                     core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
@@ -11126,6 +11154,7 @@ impl Firmware {
             let _tx = self.sksm_tx.lock();
             // SAFETY: bounds checked above (`sgx_size > 0xe01004`); stamp pointers are coherent DMA.
             unsafe {
+                self.note_m5_kick();
                 let newly_held = !self.hold_m5_gating_locked(true);
                 self.m5_ksm_advance_locked(fs_qid);
                 self.m5_ksm_advance_locked(ta_qid);

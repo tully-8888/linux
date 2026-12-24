@@ -800,3 +800,93 @@ pub(crate) fn m5_submission_effort(is_m5: bool, effort: &M5Effort) -> u32 {
         FULL_EFFORT
     }
 }
+
+/// A gap between two bursts of GPU work shorter than this is not worth ending the M5 gating hold
+/// for: the firmware only gates cores that have been idle for 2 ms, and has to wake them again.
+pub(crate) const GATING_MIN_GAP_NS: u64 = 4_000_000;
+/// Bursts in a row that followed such a short gap before the hold stays on across gaps.
+pub(crate) const GATING_SHORT_GAPS: u32 = 16;
+/// Bursts shorter than this are light while no busy share is known, as for a lone desktop frame.
+pub(crate) const LIGHT_BURST_NS: u64 = 4_000_000;
+/// The busy share below which a stream turns light, and the one from which it no longer is. Waking
+/// the cores for every frame adds to the share, so a light stream must not reach the second alone.
+pub(crate) const LIGHT_PERMILLE: u32 = 160;
+pub(crate) const HEAVY_PERMILLE: u32 = 240;
+
+/// What the GPU gives up when it runs out of work.
+///
+/// An M5 kick through the host port needs a hold that keeps the shader cores from power gating.
+/// Keeping it for 16 ms after the last completion saves the next kicks the register round trips,
+/// but frames that come faster than that then keep every core powered between them. A light GPU
+/// with gaps long enough to gate the cores ends the hold as soon as it runs out of work.
+pub(crate) struct IdlePower {
+    share: Option<u32>,
+    light: bool,
+    burst_start: Option<u64>,
+    drained_at: Option<u64>,
+    short_gaps: u32,
+    compute_waits: u64,
+    compute_waited_at: Option<u64>,
+    end_now: bool,
+}
+
+impl IdlePower {
+    pub(crate) const fn new() -> Self {
+        Self {
+            share: None,
+            light: false,
+            burst_start: None,
+            drained_at: None,
+            short_gaps: 0,
+            compute_waits: 0,
+            compute_waited_at: None,
+            end_now: false,
+        }
+    }
+
+    /// Take the busy share of the last window, or `None` once it is forgotten.
+    pub(crate) fn note_share(&mut self, permille: Option<u32>) {
+        let limit = if self.light { HEAVY_PERMILLE } else { LIGHT_PERMILLE };
+        self.light = permille.is_some_and(|share| share < limit);
+        self.share = permille;
+    }
+
+    /// Record a kick at `now`. The first one after a drain starts a burst.
+    pub(crate) fn note_kick(&mut self, now: u64) {
+        self.end_now = false;
+        self.burst_start.get_or_insert(now);
+        if let Some(at) = self.drained_at.take() {
+            self.short_gaps = if now.saturating_sub(at) < GATING_MIN_GAP_NS {
+                self.short_gaps.saturating_add(1)
+            } else {
+                0
+            };
+        }
+    }
+
+    /// Record that the GPU ran out of work at `now`, and return whether to end the gating hold
+    /// right away. `compute_waits` counts the host waits on pure compute submissions so far: such
+    /// a host submits again once it wakes, so its loop keeps the hold.
+    pub(crate) fn note_drain(&mut self, now: u64, compute_waits: u64) -> bool {
+        let burst = self.burst_start.take().map(|start| now.saturating_sub(start));
+        self.drained_at = Some(now);
+        if compute_waits != self.compute_waits {
+            self.compute_waits = compute_waits;
+            self.compute_waited_at = Some(now);
+        }
+        let compute_waited = self
+            .compute_waited_at
+            .is_some_and(|at| now.saturating_sub(at) < EFFORT_IDLE_HOLD_NS);
+        let light = match self.share {
+            Some(_) => self.light,
+            None => burst.is_some_and(|ns| ns < LIGHT_BURST_NS),
+        };
+        self.end_now = light && !compute_waited && self.short_gaps < GATING_SHORT_GAPS;
+        self.end_now
+    }
+
+    /// Whether the last drain ended the hold and no kick followed it.
+    pub(crate) fn end_now(&self) -> bool {
+        self.end_now
+    }
+}
