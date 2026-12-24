@@ -1003,6 +1003,11 @@ static int dcp_fixed_phy_stop(struct apple_dcp *dcp)
 	return ret;
 }
 
+static bool hdmi_idle_power_off = true;
+module_param_named(hdmi_idle_off, hdmi_idle_power_off, bool, 0444);
+MODULE_PARM_DESC(hdmi_idle_off,
+		 "FW27 HDMI output: power its processor and PHY off while nothing is plugged in (default: on)");
+
 /*
  * Firmware 27 finds a display only through a running PHY, so the PHY driver starts the PHY of a
  * fixed output at probe and keeps it on. Take it over once the session is up, so that it can go
@@ -1013,6 +1018,9 @@ void dcp_fabric_hdmi_phy_hold(struct apple_dcp *dcp)
 {
 	int ret;
 
+	/* Without the reference the output is never idle (dcp_v27_ext_idle_output()). */
+	if (!hdmi_idle_power_off)
+		return;
 	if (!dcp->hw.external_processor || !dcp->v27_sleep_transport || !dcp->fixed_phy ||
 	    !dcp->hdmi_hpd_irq || dcp->fixed_phy_ref)
 		return;

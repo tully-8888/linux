@@ -275,6 +275,10 @@ static void hdmi_idle_hold_test(struct kunit *test)
 	dcp->hdmi_hpd_irq = 0;
 	dcp_fabric_hdmi_phy_hold(dcp);
 	dcp->hdmi_hpd_irq = 1;
+	/* Turned off by the user */
+	hdmi_idle_power_off = false;
+	dcp_fabric_hdmi_phy_hold(dcp);
+	hdmi_idle_power_off = true;
 	KUNIT_EXPECT_FALSE(test, dcp->fixed_phy_ref);
 	KUNIT_EXPECT_STREQ(test, hdmi_idle_steps(h), "");
 
