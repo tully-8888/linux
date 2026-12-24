@@ -10909,6 +10909,8 @@ static int t6050_disp_ps_settle(void __iomem *word, u32 mask, u32 want)
 {
 	u32 v;
 
+	KUNIT_STATIC_STUB_REDIRECT(t6050_disp_ps_settle, word, mask, want);
+
 	return readl_poll_timeout_atomic(word, v, (v & mask) == want, 1, 2000);
 }
 
@@ -10968,9 +10970,10 @@ EXPORT_SYMBOL_GPL(apple_sleep_m5_display_power);
  * lowered or raised around one stop and start of that coprocessor after a wake, with the values
  * and in the order of macOS's own stop and start of it (the same for all four and for each of
  * its stops): off, the two PMC bits cleared, then CPU, FE, SYS; on, SYS, FE, CPU, then the two
- * bits set. The PMC's request word is not written: macOS writes it only when the first of the
- * four comes on or the last goes off, and here the others stay on. @dev is the coprocessor. The
- * sleep's own entry and exit don't call this.
+ * bits set. The four share one channel of the PMC's request word, T6050_DISP_PMC_EXT, which
+ * macOS writes only when the first of the four comes on or the last goes off: with the two bits,
+ * as the internal display's own channel. @dev is the coprocessor. The sleep's own entry and exit
+ * don't call this.
  */
 static const struct {
 	u8 boost, bwr;
@@ -10990,6 +10993,9 @@ static const struct {
 #define T6050_DISP_PMC_ACK		0x0158
 #define T6050_DISP_PMC_BWR		0x2020
 #define T6050_DISP_PMC_BOOST		0x2028
+/* The displays' channels in the request word, the two apple,pmc-sleep-channels names */
+#define T6050_DISP_PMC_INT		2
+#define T6050_DISP_PMC_EXT		3
 static DEFINE_MUTEX(t6050_disp_pmc_lock);
 static void __iomem *t6050_disp_pmc;
 
@@ -10999,6 +11005,21 @@ static void __iomem *t6050_disp_pmc_map_locked(void)
 	if (!t6050_disp_pmc)
 		t6050_disp_pmc = ioremap(T6050_DISP_PMC_BASE, T6050_DISP_PMC_SIZE);
 	return t6050_disp_pmc;
+}
+
+/* One channel requested or given up, until the PMC reads idle again. */
+static int t6050_disp_pmc_request(void __iomem *pmc, unsigned int channel, bool on, u32 *status)
+{
+	u32 v = readl(pmc + T6050_DISP_PMC_REQ);
+
+	if (on)
+		v |= T6050_PMC_CHANNEL_ON(channel);
+	else
+		v = (v & ~T6050_PMC_CHANNEL_ON(channel)) | T6050_PMC_CHANNEL_OFF(channel);
+	writel(v, pmc + T6050_DISP_PMC_REQ);
+	return readl_poll_timeout(pmc + T6050_DISP_PMC_ACK, *status,
+				  (*status & T6050_PMC_CHANNELS_IDLE) == T6050_PMC_CHANNELS_IDLE,
+				  1, 2000);
 }
 
 int apple_sleep_m5_display_pmc(struct device *dev, bool on)
@@ -11022,15 +11043,11 @@ int apple_sleep_m5_display_pmc(struct device *dev, bool on)
 	if (on) {
 		writel(readl(pmc + T6050_DISP_PMC_BOOST) | BIT(0), pmc + T6050_DISP_PMC_BOOST);
 		writel(readl(pmc + T6050_DISP_PMC_BWR) | BIT(0), pmc + T6050_DISP_PMC_BWR);
-		v = readl(pmc + T6050_DISP_PMC_REQ);
-		writel(v | BIT(2), pmc + T6050_DISP_PMC_REQ);
 	} else {
 		writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~BIT(0), pmc + T6050_DISP_PMC_BOOST);
 		writel(readl(pmc + T6050_DISP_PMC_BWR) & ~BIT(0), pmc + T6050_DISP_PMC_BWR);
-		v = readl(pmc + T6050_DISP_PMC_REQ);
-		writel((v & ~BIT(2)) | BIT(10), pmc + T6050_DISP_PMC_REQ);
 	}
-	ret = readl_poll_timeout(pmc + T6050_DISP_PMC_ACK, v, (v & 0xf) == 0xf, 1, 2000);
+	ret = t6050_disp_pmc_request(pmc, T6050_DISP_PMC_INT, on, &v);
 	if (ret)
 		dev_warn(s->dev, "internal display PMC %s: status %#x\n", on ? "on" : "off", v);
 	return ret;
@@ -11054,27 +11071,50 @@ bool apple_sleep_m5_dispext_power_ready(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_m5_dispext_power_ready);
 
-int apple_sleep_m5_dispext_power(struct device *dev, bool on)
+/* Whether every external coprocessor but @self reads off. One without a driver stays on. */
+static bool t6050_dispext_others_off(struct apple_sleep *s, unsigned int self)
 {
-	struct apple_sleep *s = apple_sleep;
-	void __iomem *cpu, *fe, *sys, *pmc;
+	unsigned int d, j;
+
+	for (d = 1; d < s->soc->ndisp; d++) {
+		if (d == self)
+			continue;
+		for (j = 0; j < 3; j++) {
+			u32 value = readl(sleep_region_reg(s, s->soc->ps.disp[d][j]));
+
+			if (!t6050_display_word_off(value))
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * The external coprocessors' shared channel, written only when it changes. A PMC that doesn't
+ * answer is reported and no error, as for the internal display's.
+ */
+static void t6050_dispext_channel(struct apple_sleep *s, void __iomem *pmc, bool on)
+{
+	bool was = readl(pmc + T6050_DISP_PMC_REQ) & T6050_PMC_CHANNEL_ON(T6050_DISP_PMC_EXT);
+	u32 status;
+
+	if (was == on)
+		return;
+	if (t6050_disp_pmc_request(pmc, T6050_DISP_PMC_EXT, on, &status))
+		dev_warn(s->dev, "external displays' PMC %s: status %#x\n", on ? "on" : "off",
+			 status);
+}
+
+static int t6050_dispext_power_locked(struct apple_sleep *s, void __iomem *pmc,
+				      unsigned int d, bool on)
+{
+	void __iomem *cpu, *fe, *sys;
 	unsigned long *adma_down;
-	unsigned int d, adma_bit;
+	unsigned int adma_bit;
 	u32 boost, bwr;
 	int ret = 0;
 
-	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s) ||
-	    s->soc->ndisp != ARRAY_SIZE(t6050_disp_ext_pmc) + 1)
-		return -ENODEV;
-	for (d = 1; d < s->soc->ndisp; d++)
-		if (s->display[d].np == dev->of_node)
-			break;
-	if (d == s->soc->ndisp)
-		return -ENODEV;
-	guard(mutex)(&t6050_disp_pmc_lock);
-	pmc = t6050_disp_pmc_map_locked();
-	if (!pmc)
-		return -ENOMEM;
+	lockdep_assert_held(&t6050_disp_pmc_lock);
 	boost = BIT(t6050_disp_ext_pmc[d - 1].boost);
 	bwr = BIT(t6050_disp_ext_pmc[d - 1].bwr);
 	adma_down = sleep_domain_bitmap(s, t6050_disp_ext_pmc[d - 1].adma, &adma_bit);
@@ -11094,6 +11134,7 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 		writel(0x1f04000f, cpu);
 		writel(readl(pmc + T6050_DISP_PMC_BOOST) | boost, pmc + T6050_DISP_PMC_BOOST);
 		writel(readl(pmc + T6050_DISP_PMC_BWR) | bwr, pmc + T6050_DISP_PMC_BWR);
+		t6050_dispext_channel(s, pmc, true);
 		if (!ret && adma_down)
 			clear_bit(adma_bit, adma_down);
 		dev_dbg(s->dev, "external display %u power on: %d, CPU %#x FE %#x SYS %#x, PMC boost %#x bandwidth %#x\n",
@@ -11105,6 +11146,8 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 		set_bit(adma_bit, adma_down);
 	writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~boost, pmc + T6050_DISP_PMC_BOOST);
 	writel(readl(pmc + T6050_DISP_PMC_BWR) & ~bwr, pmc + T6050_DISP_PMC_BWR);
+	if (t6050_dispext_others_off(s, d))
+		t6050_dispext_channel(s, pmc, false);
 	writel(0x0f0400ff, cpu);
 	writel(0x0f0403f0, cpu);
 	ret |= t6050_disp_ps_settle(cpu, 0xf0, 0);
@@ -11116,6 +11159,27 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 		d - 1, ret, readl(cpu), readl(fe), readl(sys),
 		readl(pmc + T6050_DISP_PMC_BOOST), readl(pmc + T6050_DISP_PMC_BWR));
 	return ret;
+}
+
+int apple_sleep_m5_dispext_power(struct device *dev, bool on)
+{
+	struct apple_sleep *s = apple_sleep;
+	void __iomem *pmc;
+	unsigned int d;
+
+	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s) ||
+	    s->soc->ndisp != ARRAY_SIZE(t6050_disp_ext_pmc) + 1)
+		return -ENODEV;
+	for (d = 1; d < s->soc->ndisp; d++)
+		if (s->display[d].np == dev->of_node)
+			break;
+	if (d == s->soc->ndisp)
+		return -ENODEV;
+	guard(mutex)(&t6050_disp_pmc_lock);
+	pmc = t6050_disp_pmc_map_locked();
+	if (!pmc)
+		return -ENOMEM;
+	return t6050_dispext_power_locked(s, pmc, d, on);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_m5_dispext_power);
 

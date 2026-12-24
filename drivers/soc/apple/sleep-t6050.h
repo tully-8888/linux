@@ -2198,7 +2198,7 @@ static int t6050_sleep_display_prepare(struct apple_sleep *s)
 /*
  * The PMC's channel requests (+0x154: bit n on, bit 8 + n its off request; +0x158 the
  * channels' idle bits). The DT's apple,pmc-sleep-channels go down, each from its own write,
- * and only those that read on. Linux never writes it otherwise.
+ * and only those that read on. Otherwise only the displays' own stops and starts write it.
  */
 #define T6050_PMC_CHANNELS		0x154
 #define T6050_PMC_CHANNEL_IDLE		0x158
