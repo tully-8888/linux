@@ -23,6 +23,7 @@ void dcp_cec_poll_edid(struct apple_dcp *dcp);
 bool dcp_cec_busy(struct apple_dcp *dcp);
 void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep);
 void dcp_cec_hib_reset(struct apple_dcp *dcp);
+void dcp_cec_idle(struct apple_dcp *dcp, bool idle);
 
 void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 			  const char *class, s64 unit);
@@ -70,6 +71,10 @@ static inline void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
 }
 
 static inline void dcp_cec_hib_reset(struct apple_dcp *dcp)
+{
+}
+
+static inline void dcp_cec_idle(struct apple_dcp *dcp, bool idle)
 {
 }
 

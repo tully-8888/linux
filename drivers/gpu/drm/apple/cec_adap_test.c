@@ -1332,6 +1332,74 @@ static void cec_adap_pm_sleep_local_disable_and_clear_la_test(struct kunit *test
 }
 
 /*
+ * A display processor that powers off idle pauses CEC until its wake is
+ * through: the firmware announces the service again while it starts, before
+ * it takes calls. A system sleep that overlaps pauses CEC on its own account.
+ */
+static void cec_adap_idle_pause_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	unsigned int edid_calls;
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].channel = 7;
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* The port closes right before the power-off: the address goes at once. */
+	dcp_cec_close_port(ctx->dcp, &ctx->port_srv);
+	dcp_cec_idle(ctx->dcp, true);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)CEC_PHYS_ADDR_INVALID);
+
+	/* 1. Woken for a system sleep: paused until that is over too. */
+	ctx->edid_pa = 0x2000;
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	dcp_cec_idle(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2000);
+
+	/* 2. Off across a system sleep: its end does not wake CEC. */
+	dcp_cec_idle(ctx->dcp, true);
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	dcp_cec_idle(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 3U);
+
+	/* 3. A wake of a processor that was never off asks the firmware nothing. */
+	edid_calls = ctx->get_edid_calls;
+	dcp_cec_idle(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, edid_calls);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+/*
  * External DCP kept idle-dark across sleep (s2r_fw_down == true) must not
  * attempt to reopen or reconcile its stale CEC EPIC service on PM wake.
  */
@@ -1387,6 +1455,7 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pm_sleep_same_service_reconcile_test),
 	KUNIT_CASE(cec_adap_pm_sleep_terminate_without_replacement_test),
 	KUNIT_CASE(cec_adap_pm_sleep_local_disable_and_clear_la_test),
+	KUNIT_CASE(cec_adap_idle_pause_test),
 	KUNIT_CASE(cec_adap_pm_sleep_fw_down_skips_reconcile_test),
 	{}
 };

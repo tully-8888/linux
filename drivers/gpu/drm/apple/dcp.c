@@ -15178,6 +15178,7 @@ static void dcp_ext_idle_open(struct apple_dcp *dcp)
 	dcp->ext_idle_err = 0;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		WRITE_ONCE(dcp->ext_idle_paused, false);
+	dcp_cec_idle(dcp, false);
 }
 
 /*
@@ -15256,6 +15257,7 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 	iomfb_pause_presentation(dcp, false);
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		WRITE_ONCE(dcp->ext_idle_paused, false);
+	dcp_cec_idle(dcp, false);
 	dev_dbg(dcp->dev, "dcpext idle: woke in %lld ms\n",
 		ktime_ms_delta(ktime_get(), start));
 	return 0;
@@ -15453,6 +15455,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			ret = -EBUSY;
 			goto err_defer_darts;
 		}
+		dcp_cec_idle(dcp, true);
 	}
 	if (dcp->t6041_ext_idle) {
 		if (dcp_t6041_ext_idle_busy(dcp) || !dcp_t6041_ext_idle_settled(dcp)) {
@@ -15638,6 +15641,7 @@ err_defer_darts:
 	iomfb_pause_presentation(dcp, false);
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		WRITE_ONCE(dcp->ext_idle_paused, false);
+	dcp_cec_idle(dcp, false);
 	if (!dcp->ext_idle_armed)
 		return;
 	mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,

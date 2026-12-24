@@ -60,7 +60,7 @@ struct dcp_cec {
 	bool enabled;
 	bool rx_enabled;
 	bool stopping;
-	bool sleeping;
+	u8 sleeping;		/* DCP_CEC_SLEEP_*: no RPC while any is set */
 	bool terminate_pending;
 	bool pa_invalidate_pending;
 	bool hpd_event_pending;
@@ -1111,9 +1111,17 @@ bool dcp_cec_busy(struct apple_dcp *dcp)
 	return work_busy(&cec->lifecycle_work) || work_busy(&cec->tx_work);
 }
 
-void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
+/*
+ * The two overlap: a display processor that is off idle can be woken for a
+ * system sleep, and can stay off across one.
+ */
+#define DCP_CEC_SLEEP_SYSTEM	BIT(0)
+#define DCP_CEC_SLEEP_IDLE	BIT(1)
+
+static void dcp_cec_set_sleeping(struct apple_dcp *dcp, u8 why, bool sleep)
 {
 	struct dcp_cec *cec;
+	u8 was;
 
 	if (!dcp || !dcp->cec)
 		return;
@@ -1121,13 +1129,13 @@ void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
 	cec = dcp->cec;
 	if (sleep) {
 		scoped_guard(spinlock_irqsave, &cec->lock) {
-			if (cec->sleeping)
-				return;
-			cec->sleeping = true;
-			cec->tx_seq++;
-			cec->tx_pending = false;
-			cec->poll_pa_pending = false;
-			cec->pa_reconcile_pending = false;
+			if (!cec->sleeping) {
+				cec->tx_seq++;
+				cec->tx_pending = false;
+				cec->poll_pa_pending = false;
+				cec->pa_reconcile_pending = false;
+			}
+			cec->sleeping |= why;
 		}
 		cancel_work_sync(&cec->tx_work);
 		cancel_work_sync(&cec->lifecycle_work);
@@ -1135,9 +1143,11 @@ void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
 	}
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (!cec->sleeping)
+		was = cec->sleeping;
+		cec->sleeping &= ~why;
+		/* It was not asleep, or still is for the other reason. */
+		if (!was || cec->sleeping)
 			return;
-		cec->sleeping = false;
 		if (!cec->stopping && cec->adap) {
 			bool fw_down = READ_ONCE(dcp->s2r_fw_down);
 
@@ -1204,6 +1214,24 @@ void dcp_cec_hib_reset(struct apple_dcp *dcp)
 	ep = xchg(&cec->owned_avep, NULL);
 	if (ep)
 		afk_quiesce(ep);
+}
+
+void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
+{
+	dcp_cec_set_sleeping(dcp, DCP_CEC_SLEEP_SYSTEM, sleep);
+}
+
+/*
+ * The external display processor is about to power off idle (@idle), or runs
+ * again. Its firmware announces the CEC service anew while it starts, before
+ * it takes calls: Open has to wait for the end of the wake.
+ */
+void dcp_cec_idle(struct apple_dcp *dcp, bool idle)
+{
+	/* A display that has just gone gives up its address now, not at the next wake. */
+	if (idle && dcp && dcp->cec)
+		flush_work(&dcp->cec->lifecycle_work);
+	dcp_cec_set_sleeping(dcp, DCP_CEC_SLEEP_IDLE, idle);
 }
 
 void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
