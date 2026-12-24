@@ -32,7 +32,10 @@ struct dcp_swap_v27 {
 	u32 bg_color;
 	u8 reserved_158[0x24];
 	u32 swap_intent;
-	u8 reserved_180[0x1d4];
+	u8 reserved_180[0x1d1];
+	u8 async_swap;
+	u8 async_swap_hw;
+	u8 reserved_353;
 
 	u8 brightness_update;
 	u8 reserved_355[3];
@@ -126,6 +129,8 @@ static_assert(offsetof(struct dcp_swap_submit_req_v27_a407, swap_null) == 0x1d22
 static_assert(offsetof(struct dcp_swap_submit_req_v27_a407, surf_null) == 0x1d23);
 static_assert(offsetof(struct dcp_swap_submit_req_v27_a407, unknown_output_null) == 0x1d2f);
 static_assert(offsetof(struct dcp_swap_v27, swap_intent) == 0x17c);
+static_assert(offsetof(struct dcp_swap_v27, async_swap) == 0x351);
+static_assert(offsetof(struct dcp_swap_v27, async_swap_hw) == 0x352);
 static_assert(offsetof(struct dcp_swap_v27, brightness_update) == 0x354);
 static_assert(offsetof(struct dcp_swap_v27, brightness_nits) == 0x35e);
 static_assert(offsetof(struct dcp_swap_v27, bl_flags) == 0x358);
@@ -137,6 +142,26 @@ void iomfb_serialize_present_v27(struct dcp_swap_submit_req_v27 *wire,
 				const struct dcp_swap_submit_req_h17p *request);
 void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
 				      const struct dcp_swap_submit_req_h17p *request);
+
+static inline bool iomfb_v27_async_swap_eligible(bool requested,
+						 u32 swap_enabled,
+						 bool primary_null,
+						 bool brightness_update,
+						 bool edr_active,
+						 bool peer_active)
+{
+	return requested && swap_enabled == BIT(0) && !primary_null &&
+	       !brightness_update && !edr_active && !peer_active;
+}
+
+static inline void iomfb_v27_apply_async_swap(struct dcp_swap_v27 *swap,
+					      bool async_swap)
+{
+	if (!async_swap)
+		return;
+	swap->async_swap = 1;
+	swap->async_swap_hw = 1;
+}
 /* D003 extended bandwidth reply: the short reply plus its scratch slot */
 struct dcp_v27_rt_bw_extended_reply {
 	struct apple_dcp_h17p_rt_bw_config config;

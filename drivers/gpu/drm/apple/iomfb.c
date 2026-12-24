@@ -7381,9 +7381,9 @@ static u32 dcp_pace_ns(struct apple_dcp *dcp, const struct drm_crtc_state *state
 {
 	const struct drm_display_mode *mode = &state->mode;
 
-	if (!state->active || state->vrr_enabled || !dcp_paced_rates(dcp) ||
-	    mode->clock <= 0 || !mode->htotal || !mode->vtotal ||
-	    dcp_mode_is_promotion(mode))
+	if (!state->active || state->vrr_enabled || state->async_flip ||
+	    !dcp_paced_rates(dcp) || mode->clock <= 0 || !mode->htotal ||
+	    !mode->vtotal || dcp_mode_is_promotion(mode))
 		return 0;
 	return div_u64((u64)mode->htotal * mode->vtotal * 1000000ULL, mode->clock);
 }
@@ -8302,6 +8302,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	in->enable = crtc_state->enable;
 	in->active = crtc_state->active;
 	in->vrr_enabled = crtc_state->vrr_enabled;
+	in->async_flip = crtc_state->async_flip;
 	in->planes_changed = crtc_state->planes_changed || detached;
 	in->color_mgmt_changed = crtc_state->color_mgmt_changed;
 	if (crtc_state->ctm) {
@@ -10348,6 +10349,23 @@ bool dcp_cursor_resync(struct platform_device *pdev)
 	return dcp->cursor_has_surf && READ_ONCE(dcp->cursor_resync) &&
 	       !READ_ONCE(dcp->iomfb.presentation_paused) &&
 	       !READ_ONCE(dcp->iomfb.peer_paused);
+}
+
+bool dcp_async_page_flip_supported(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	return dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G;
+}
+
+bool dcp_async_flip_allowed(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	return dcp_async_page_flip_supported(pdev) &&
+	       !READ_ONCE(dcp->peer_active) &&
+	       !READ_ONCE(dcp->boot_surface_pending);
 }
 
 void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)

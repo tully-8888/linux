@@ -1321,6 +1321,65 @@ static int apple_drm_take_unplugged_crtcs(struct drm_atomic_commit *state)
 	return 0;
 }
 
+VISIBLE_IF_KUNIT bool
+apple_async_flip_fb_compatible(const struct drm_framebuffer *old_fb,
+			       const struct drm_framebuffer *new_fb)
+{
+	unsigned int i, planes;
+
+	if (!old_fb || !new_fb || !new_fb->format || new_fb->format->is_yuv)
+		return false;
+	if (old_fb->format != new_fb->format ||
+	    old_fb->modifier != new_fb->modifier ||
+	    old_fb->width != new_fb->width ||
+	    old_fb->height != new_fb->height)
+		return false;
+	planes = clamp_t(unsigned int, new_fb->format->num_planes, 1,
+			 DRM_FORMAT_MAX_PLANES);
+	for (i = 0; i < planes; i++) {
+		if (old_fb->pitches[i] != new_fb->pitches[i] ||
+		    old_fb->offsets[i] != new_fb->offsets[i])
+			return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_async_flip_fb_compatible);
+
+static int apple_atomic_check_async_flip(struct drm_device *dev,
+					 struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+		struct drm_plane_state *old_primary, *new_primary;
+
+		if (!new_crtc_state->async_flip)
+			continue;
+		if (t8132_ext_crtc(crtc) || !to_apple_crtc(crtc)->dcp ||
+		    !dcp_async_flip_allowed(to_apple_crtc(crtc)->dcp))
+			return -EINVAL;
+		if (!new_crtc_state->active ||
+		    drm_atomic_crtc_needs_modeset(new_crtc_state) ||
+		    new_crtc_state->color_mgmt_changed)
+			return -EINVAL;
+		if (!crtc->primary ||
+		    (new_crtc_state->plane_mask & ~drm_plane_mask(crtc->primary)))
+			return -EINVAL;
+		old_primary = drm_atomic_get_old_plane_state(state, crtc->primary);
+		new_primary = drm_atomic_get_new_plane_state(state, crtc->primary);
+		if (!old_primary || !new_primary ||
+		    old_primary->crtc != crtc || !old_primary->visible ||
+		    new_primary->crtc != crtc || !new_primary->visible)
+			return -EINVAL;
+		if (!apple_async_flip_fb_compatible(old_primary->fb,
+						    new_primary->fb))
+			return -EINVAL;
+	}
+	return 0;
+}
+
 static int apple_atomic_check(struct drm_device *dev,
 			      struct drm_atomic_commit *state)
 {
@@ -1376,6 +1435,8 @@ static int apple_atomic_check(struct drm_device *dev,
 		if (t8132_ext_crtc(crtc) || !crtc_state->active ||
 		    !dcp_cursor_resync(to_apple_crtc(crtc)->dcp))
 			continue;
+		if (crtc_state->async_flip)
+			return -EINVAL;
 		drm_for_each_plane(plane, dev) {
 			if (t8132_ext_plane(plane) || !to_apple_plane(plane)->cursor ||
 			    !(plane->possible_crtcs & drm_crtc_mask(crtc)))
@@ -1448,6 +1509,10 @@ static int apple_atomic_check(struct drm_device *dev,
 	}
 
 	ret = drm_atomic_helper_check_planes(dev, state);
+	if (ret)
+		return ret;
+
+	ret = apple_atomic_check_async_flip(dev, state);
 	if (ret)
 		return ret;
 
@@ -3899,6 +3964,14 @@ static int apple_drm_init(struct device *dev)
 		apple->drm.mode_config.cursor_width = 256;
 		apple->drm.mode_config.cursor_height = 256;
 		break;
+	}
+
+	drm_for_each_crtc(crtc, &apple->drm) {
+		if (!t8132_ext_crtc(crtc) &&
+		    dcp_async_page_flip_supported(to_apple_crtc(crtc)->dcp)) {
+			apple->drm.mode_config.async_page_flip = true;
+			break;
+		}
 	}
 
 	drm_mode_config_reset(&apple->drm);

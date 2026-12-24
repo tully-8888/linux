@@ -129,6 +129,7 @@ struct iomfb_atomic_input {
 	bool enable;
 	bool active;
 	bool vrr_enabled;
+	bool async_flip;
 	bool planes_changed;
 	bool color_mgmt_changed;
 	bool has_ctm;
@@ -1292,6 +1293,8 @@ struct apple_dcp {
 	 * that table). Everywhere else A408 and the records above, as before.
 	 */
 	bool v27_a407;
+	/* Next firmware-27 single-surface swap requests hardware immediate flip. */
+	bool v27_async_swap;
 	struct dcp_swap_submit_req_v27_a407 present_v27_a407;
 	struct dcp_swap_submit_req_v27_a407 peer_present_v27_a407;
 
@@ -2527,6 +2530,8 @@ int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);
+bool apple_async_flip_fb_compatible(const struct drm_framebuffer *old_fb,
+				    const struct drm_framebuffer *new_fb);
 bool apple_dcp_plane_config_for_surf(bool cursor,
 				     const unsigned long *iomfb_surfaces,
 				     u32 surf, int plane_idx,

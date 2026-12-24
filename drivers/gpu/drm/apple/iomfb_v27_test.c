@@ -3937,6 +3937,136 @@ static void v27_3plane_overlay_retire_on_wake_test(struct kunit *test)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+static void v27_async_swap_wire_and_gating_test(struct kunit *test)
+{
+	struct dcp_swap_submit_req_h17p *req;
+	struct dcp_swap_submit_req_v27 *wire;
+	struct dcp_swap_submit_req_v27_a407 *wire_a407;
+
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	wire = kunit_kzalloc(test, sizeof(*wire), GFP_KERNEL);
+	wire_a407 = kunit_kzalloc(test, sizeof(*wire_a407), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_ASSERT_NOT_NULL(test, wire);
+	KUNIT_ASSERT_NOT_NULL(test, wire_a407);
+
+	KUNIT_EXPECT_EQ(test, offsetof(struct dcp_swap_v27, async_swap), 0x351UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct dcp_swap_v27, async_swap_hw), 0x352UL);
+
+	req->swap.swap_id = 42;
+	req->swap.swap_enabled = BIT(0);
+	req->swap.swap_completed = BIT(0);
+	req->surf_null[0] = false;
+	req->surf_null[1] = true;
+	req->surf_null[2] = true;
+	req->surf_null[3] = true;
+
+	/* Only single-surface slot-0 RGB with no backlight/EDR/peer is eligible. */
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_async_swap_eligible(true, BIT(0), false,
+							      false, false, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(false, BIT(0), false,
+							       false, false, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(true, BIT(0) | BIT(1), false,
+							       false, false, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(true, BIT(0) | BIT(2), false,
+							       false, false, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(true, BIT(0) | BIT(3), false,
+							       false, false, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(true, BIT(0), true,
+							       false, false, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(true, BIT(0), false,
+							       true, false, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(true, BIT(0), false,
+							       false, true, false));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_async_swap_eligible(true, BIT(0), false,
+							       false, false, true));
+
+	iomfb_serialize_present_v27(wire, req);
+	KUNIT_EXPECT_EQ(test, wire->swap.async_swap, (u8)0);
+	KUNIT_EXPECT_EQ(test, wire->swap.async_swap_hw, (u8)0);
+	iomfb_v27_apply_async_swap(&wire->swap, true);
+	KUNIT_EXPECT_EQ(test, wire->swap.async_swap, (u8)1);
+	KUNIT_EXPECT_EQ(test, wire->swap.async_swap_hw, (u8)1);
+	KUNIT_EXPECT_EQ(test, wire->swap.brightness_update, (u8)0);
+
+	iomfb_serialize_present_v27_a407(wire_a407, req);
+	iomfb_v27_apply_async_swap(&wire_a407->swap, true);
+	KUNIT_EXPECT_EQ(test, wire_a407->swap.async_swap, (u8)1);
+	KUNIT_EXPECT_EQ(test, wire_a407->swap.async_swap_hw, (u8)1);
+	KUNIT_EXPECT_EQ(test, wire_a407->swap.brightness_update, (u8)0);
+}
+
+static void v27_async_flip_atomic_check_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	struct drm_format_info rgb_fmt = { .format = DRM_FORMAT_ARGB8888, .is_yuv = false };
+	struct drm_format_info rgb_alt = { .format = DRM_FORMAT_ABGR8888, .is_yuv = false };
+	struct drm_format_info yuv_fmt = { .format = DRM_FORMAT_NV12, .is_yuv = true };
+	struct drm_framebuffer old_fb = {
+		.format = &rgb_fmt,
+		.modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+		.width = 3024,
+		.height = 1964,
+		.pitches = { 12288 },
+	};
+	struct drm_framebuffer new_fb = old_fb;
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	platform_set_drvdata(pdev, dcp);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P;
+	KUNIT_EXPECT_TRUE(test, dcp_async_page_flip_supported(pdev));
+	KUNIT_EXPECT_TRUE(test, dcp_async_flip_allowed(pdev));
+
+	dcp->peer_active = true;
+	KUNIT_EXPECT_TRUE(test, dcp_async_page_flip_supported(pdev));
+	KUNIT_EXPECT_FALSE(test, dcp_async_flip_allowed(pdev));
+	dcp->peer_active = false;
+
+	dcp->boot_surface_pending = true;
+	KUNIT_EXPECT_FALSE(test, dcp_async_flip_allowed(pdev));
+	dcp->boot_surface_pending = false;
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	KUNIT_EXPECT_FALSE(test, dcp_async_page_flip_supported(pdev));
+	KUNIT_EXPECT_FALSE(test, dcp_async_flip_allowed(pdev));
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_FALSE(test, dcp_async_page_flip_supported(pdev));
+
+	/* Framebuffer compatibility: matching RGB linear/Interchange passes. */
+	KUNIT_EXPECT_TRUE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+	old_fb.modifier = DRM_FORMAT_MOD_LINEAR;
+	new_fb.modifier = DRM_FORMAT_MOD_LINEAR;
+	KUNIT_EXPECT_TRUE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+
+	/* Mismatches and YUV must be rejected. */
+	new_fb.modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+	KUNIT_EXPECT_FALSE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+	new_fb = old_fb;
+	new_fb.format = &rgb_alt;
+	KUNIT_EXPECT_FALSE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+	new_fb = old_fb;
+	new_fb.width = 1920;
+	KUNIT_EXPECT_FALSE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+	new_fb = old_fb;
+	new_fb.pitches[0] = 16384;
+	KUNIT_EXPECT_FALSE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+	new_fb = old_fb;
+	new_fb.offsets[0] = 4096;
+	KUNIT_EXPECT_FALSE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+	old_fb.format = &yuv_fmt;
+	new_fb = old_fb;
+	KUNIT_EXPECT_FALSE(test, apple_async_flip_fb_compatible(&old_fb, &new_fb));
+	KUNIT_EXPECT_FALSE(test, apple_async_flip_fb_compatible(NULL, &new_fb));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -3995,6 +4125,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_notification_callbacks_test),
 	KUNIT_CASE(v27_3plane_overlay_and_cursor_test),
 	KUNIT_CASE(v27_3plane_overlay_retire_on_wake_test),
+	KUNIT_CASE(v27_async_swap_wire_and_gating_test),
+	KUNIT_CASE(v27_async_flip_atomic_check_test),
 	{}
 };
 
