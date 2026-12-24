@@ -68,9 +68,10 @@ A kernel thermal policy (the M5 GPU governor) sets the fans through
 macsmc_hwmon_fans_request() (every fan whose node names its mode, target,
 minimum and maximum keys, with or without apple,fan-manual-control) or
 macsmc_hwmon_fans_request_manual() (only fans with apple,fan-manual-control),
-as a share of each fan's range. Both use the same manual mode, leave fans
-userspace holds alone, and return their fans to the SMC at suspend, shutdown
-and removal like userspace's.
+as a share of each fan's range. Of fans with the same limits, one the SMC runs
+faster keeps its ratio to the slowest, up to its maximum. Both use the same
+manual mode, leave fans userspace holds alone, and return their fans to the SMC
+at suspend, shutdown and removal like userspace's.
 
 When a board's Devicetree also gives ``apple,soc-die-fan-trip-millicelsius``,
 ``apple,soc-die-fan-hysteresis-millicelsius`` and ``apple,soc-die-fan-hold-ms``

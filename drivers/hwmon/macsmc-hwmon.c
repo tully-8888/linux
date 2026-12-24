@@ -34,6 +34,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/seq_file.h>
@@ -142,6 +143,10 @@ struct macsmc_hwmon_fan {
 	unsigned int gpu_step;
 	/* SMC target/speed floor captured before taking manual control. */
 	long smc_floor;
+	/* SMC target (0 if no use for a ratio) and limits when the SMC last drove every fan. */
+	long smc_target;
+	long smc_min;
+	long smc_max;
 	/* A userspace target lapses here unless it is written again. */
 	unsigned long lease_until;
 	/* Held at its maximum by the fan guard until it is cool again. */
@@ -195,6 +200,8 @@ struct macsmc_hwmon_fans {
 	bool unlocked;
 	/* Owned fans, including pending releases. */
 	u32 manual;
+	/* The present request has noted every SMC target. */
+	bool noted;
 	/* Suspended, shut down or going away: every fan stays with the SMC. */
 	bool stopped;
 	/* apple,fan-guard-keys: listed, and how many of them this SMC has. */
@@ -547,6 +554,27 @@ static int macsmc_hwmon_fan_read_mode(struct macsmc_hwmon *hwmon,
 	return ret;
 }
 
+/*
+ * Once the SMC drives every fan again, its old targets are no floor any more,
+ * unless the present request noted them: the next fan may still need its own.
+ */
+static void macsmc_hwmon_fans_forget_floors(struct macsmc_hwmon *hwmon)
+{
+	u32 i;
+
+	if (hwmon->fan.manual || hwmon->fan.noted)
+		return;
+	for (i = 0; i < hwmon->fan.count; i++)
+		hwmon->fan.fans[i].smc_floor = 0;
+}
+
+/* Start a request that may take fans over. Called with the fan lock held. */
+static void macsmc_hwmon_fans_begin(struct macsmc_hwmon *hwmon)
+{
+	hwmon->fan.noted = false;
+	macsmc_hwmon_fans_forget_floors(hwmon);
+}
+
 static void macsmc_hwmon_fan_released(struct macsmc_hwmon *hwmon,
 				      struct macsmc_hwmon_fan *fan)
 {
@@ -557,6 +585,7 @@ static void macsmc_hwmon_fan_released(struct macsmc_hwmon *hwmon,
 	fan->smc_floor = 0;
 	fan->ramp_permille = 0;
 	hwmon->fan.manual--;
+	macsmc_hwmon_fans_forget_floors(hwmon);
 }
 
 /* A pending release retains ownership without needing the unlock. */
@@ -732,13 +761,8 @@ static int macsmc_hwmon_fan_auto(struct macsmc_hwmon *hwmon,
 	return ret;
 }
 
-/*
- * Read the SMC target before taking manual control so kernel cooling never
- * slows a fan below what the SMC requested (e.g. for charging, PSU, SSD or
- * case thermals).
- */
-static long macsmc_hwmon_fan_read_floor(struct macsmc_hwmon *hwmon,
-					struct macsmc_hwmon_fan *fan)
+static long macsmc_hwmon_fan_read_target(struct macsmc_hwmon *hwmon,
+					 struct macsmc_hwmon_fan *fan)
 {
 	long smc_set = 0;
 
@@ -747,6 +771,66 @@ static long macsmc_hwmon_fan_read_floor(struct macsmc_hwmon *hwmon,
 	    smc_set > 0)
 		return smc_set;
 	return 0;
+}
+
+/*
+ * Read the SMC target before taking manual control so kernel cooling never
+ * slows a fan below what the SMC requested (e.g. for charging, PSU, SSD or
+ * case thermals). If the SMC still drives every fan, note all their targets,
+ * once per request: when one fan is out of its loop they no longer belong
+ * together. A later read that fails or is lower does not reduce a noted floor,
+ * even one that is no use for a ratio.
+ */
+static long macsmc_hwmon_fan_read_floor(struct macsmc_hwmon *hwmon,
+					struct macsmc_hwmon_fan *fan)
+{
+	bool note = !hwmon->fan.manual && !hwmon->fan.noted;
+	long target;
+	u32 i;
+
+	for (i = 0; note && i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *each = &hwmon->fan.fans[i];
+
+		target = macsmc_hwmon_fan_read_target(hwmon, each);
+		each->smc_floor = target;
+		each->smc_target = 0;
+		if (!macsmc_hwmon_read_key(hwmon->smc, &each->min, 1, &each->smc_min) &&
+		    !macsmc_hwmon_read_key(hwmon->smc, &each->max, 1, &each->smc_max) &&
+		    each->smc_min > 0 && target >= each->smc_min && target <= each->smc_max)
+			each->smc_target = target;
+	}
+	if (note) {
+		hwmon->fan.noted = true;
+		if (fan->smc_floor)
+			return fan->smc_floor;
+	}
+
+	return max(macsmc_hwmon_fan_read_target(hwmon, fan), fan->smc_floor);
+}
+
+/*
+ * The SMC may run one of several fans with the same limits faster: on J714s the
+ * second one gets 1.08 times the target of the first at any load. @rpm is what a
+ * kernel request means for the slowest of them; return what it means for @fan,
+ * which is never less.
+ */
+static long macsmc_hwmon_fan_lead(const struct macsmc_hwmon *hwmon,
+				  const struct macsmc_hwmon_fan *fan, long rpm)
+{
+	long slowest = fan->smc_target;
+	long scaled;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		const struct macsmc_hwmon_fan *other = &hwmon->fan.fans[i];
+
+		if (other->smc_target && other->smc_min == fan->smc_min &&
+		    other->smc_max == fan->smc_max)
+			slowest = min(slowest, other->smc_target);
+	}
+	if (!slowest || check_mul_overflow(rpm, fan->smc_target, &scaled))
+		return rpm;
+	return max(scaled / slowest, rpm);
 }
 
 /*
@@ -1198,7 +1282,8 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, &min);
 	if (!ret)
 		ret = macsmc_hwmon_read_key(hwmon->smc, &fan->max, 1, &max);
-	if (!ret && (min <= 0 || max < min))
+	/* The target is returned as an int. */
+	if (!ret && (min <= 0 || max < min || max > INT_MAX))
 		ret = -EIO;
 	if (ret)
 		return ret;
@@ -1207,10 +1292,14 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 	ret = macsmc_hwmon_fan_manual(hwmon, fan, hwmon->fan.cooling_state != 0);
 	if (!ret) {
 		long floor = clamp(fan->smc_floor, 0L, max);
+		long plain = min + (max - min) * demand / 1000;
 
 		thermal = min + (max - min) * macsmc_fan_thermal_demand(hwmon) / 1000;
-		target = clamp(max_t(long, min + (max - min) * demand / 1000, floor),
-			       min, max);
+		target = macsmc_hwmon_fan_lead(hwmon, fan, plain);
+		/* The ratio must not make @step keep a fan below its plain share. */
+		if (target > plain)
+			thermal = plain;
+		target = clamp(max(target, floor), min, max);
 		if (fan->kernel &&
 		    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
 		    (now == target ||
@@ -1278,6 +1367,7 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 	u32 i;
 
 	guard(mutex)(&hwmon->fan.lock);
+	macsmc_hwmon_fans_begin(hwmon);
 
 	if (hwmon->fan.stopped)
 		return;
@@ -1350,6 +1440,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 		return -EINVAL;
 
 	guard(mutex)(&hwmon->fan.lock);
+	macsmc_hwmon_fans_begin(hwmon);
 
 	/* While the guard holds the fans at their maximum, only it hands them back. */
 	if (hwmon->fan.guard_hot)
@@ -1418,6 +1509,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 	permille = min(permille, 1000U);
 
 	guard(mutex)(&hwmon->fan.lock);
+	macsmc_hwmon_fans_begin(hwmon);
 
 	/* Even while hot: the guard hands the fans back to what is still requested. */
 	for (i = 0; !permille && i < hwmon->fan.count; i++)
@@ -1488,7 +1580,9 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
  * The fans go through the same manual mode as a userspace request, so the
  * mode key has one owner: fans userspace holds are left alone, and every fan
  * returns to the SMC at suspend, shutdown and unbind. Only fans whose device
- * tree node names their mode, target, minimum and maximum keys take part.
+ * tree node names their mode, target, minimum and maximum keys take part. Of
+ * fans with the same limits, one the SMC runs faster keeps its ratio to the
+ * slowest, up to its maximum.
  *
  * Return: the first such fan's target in rpm for a non-zero @permille, or 0
  * when @permille is 0 (even when no fan is kernel-owned); -ENODEV if @dev is

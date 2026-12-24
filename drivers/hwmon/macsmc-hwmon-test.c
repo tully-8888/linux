@@ -893,10 +893,19 @@ static struct kunit_suite macsmc_hwmon_test_suite = {
  * and refuses AUTO; AUTO in manual mode leads back to system mode. The model
  * needs the SMC read/write stubs of CONFIG_MFD_MACSMC_KUNIT_TEST.
  */
+#define FAN_TEST_F1000	0x447a0000	/* 1000.0f */
 #define FAN_TEST_F1350	0x44a8c000	/* 1350.0f */
+#define FAN_TEST_F1458	0x44b64000	/* 1458.0f */
 #define FAN_TEST_F2500	0x451c4000	/* 2500.0f */
+#define FAN_TEST_F2700	0x4528c000	/* 2700.0f */
 #define FAN_TEST_F3000	0x453b8000	/* 3000.0f */
+#define FAN_TEST_F4000	0x457a0000	/* 4000.0f */
+#define FAN_TEST_F5000	0x459c4000	/* 5000.0f */
+#define FAN_TEST_F5349	0x45a72800	/* 5349.0f */
 #define FAN_TEST_F5777	0x45b48800	/* 5777.0f */
+#define FAN_TEST_F6000	0x45bb8000	/* 6000.0f */
+#define FAN_TEST_F2P31	0x4f000000	/* 2^31 */
+#define FAN_TEST_F2P56	0x5b800000	/* 2^56 */
 #define FAN_TEST_T60	0x42700000	/* 60.0f */
 #define FAN_TEST_T89	0x42b20000	/* 89.0f */
 #define FAN_TEST_T90	0x42b40000	/* 90.0f */
@@ -910,6 +919,10 @@ struct macsmc_fan_test {
 	struct macsmc_hwmon hwmon;
 	struct macsmc_hwmon_fan fans[2];
 	bool legacy;
+	/* Fan 1's limits are 1.08 times fan 0's, as on J516c, and not the same. */
+	bool uneven;
+	/* The maximum of both fans, if not 0. */
+	u32 max;
 	u8 mode[2];
 	u32 target[2];
 	u8 ftst;
@@ -930,6 +943,12 @@ struct macsmc_fan_test {
 	bool direct;
 	int manual_settle[2];
 	bool manual_settling[2];
+	/* What the next read of a target returns, once, instead of target[]. */
+	u32 target_once[2];
+	/* Only the first read of each target works, or later ones return @reread. */
+	bool fail_rereads;
+	u32 reread;
+	int target_reads[2];
 	int target_writes;
 	smc_key fail_key;
 	smc_key fail_read_key;
@@ -1000,13 +1019,20 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 		value = t->mode[i];
 		break;
 	case __SMC_KEY('F', 0, 'M', 'n'):
-		value = FAN_TEST_F1350;
+		value = t->uneven && i ? FAN_TEST_F1458 : FAN_TEST_F1350;
 		break;
 	case __SMC_KEY('F', 0, 'M', 'x'):
-		value = FAN_TEST_F5777;
+		value = t->uneven && !i ? FAN_TEST_F5349 : FAN_TEST_F5777;
+		if (t->max)
+			value = t->max;
 		break;
 	case __SMC_KEY('F', 0, 'T', 'g'):
-		value = t->target[i];
+		if (t->target_reads[i]++ && t->fail_rereads)
+			return -EIO;
+		value = t->target_once[i] ? t->target_once[i] : t->target[i];
+		t->target_once[i] = 0;
+		if (t->reread && t->target_reads[i] > 1)
+			value = t->reread;
 		break;
 	default:
 		KUNIT_FAIL(t->test, "unexpected read of %08x", key);
@@ -1256,6 +1282,9 @@ static void macsmc_fan_test_no_unlock_key(struct kunit *test)
 	for (int i = 0; i < 2; i++)
 		t->fans[i].attrs = HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(&dev, 1000, 0), -EOPNOTSUPP);
+	/* A refusal costs no look at the SMC's targets. */
+	KUNIT_EXPECT_EQ(test, t->target_reads[0], 0);
+	KUNIT_EXPECT_EQ(test, t->target_reads[1], 0);
 	KUNIT_EXPECT_EQ(test, t->writes, 0);
 
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EIO);
@@ -2618,6 +2647,329 @@ static void macsmc_fan_test_watch_kernel(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+static long fan_test_rpm(struct macsmc_fan_test *t, int i)
+{
+	long rpm = -1;
+
+	macsmc_hwmon_read_key(&t->smc, &t->fans[i].set, 1, &rpm);
+	return rpm;
+}
+
+/* The SMC runs fan 1 at 1.08 times the speed of fan 0, and so does a kernel request. */
+static void macsmc_fan_test_ratio(struct kunit *test)
+{
+	static const struct {
+		unsigned int permille;
+		long rpm[2];
+	} steps[] = {
+		/* Never less than the SMC's own targets, nor more than the maximum. */
+		{ 100, { 2500, 2700 } },
+		{ 500, { 3563, 3848 } },
+		{ 900, { 5334, 5760 } },
+		{ 1000, { 5777, 5777 } },
+		{ 500, { 3563, 3848 } },
+	};
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	t->target[0] = FAN_TEST_F2500;
+	t->target[1] = FAN_TEST_F2700;
+	for (int i = 0; i < ARRAY_SIZE(steps); i++) {
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, steps[i].permille, 0),
+				steps[i].rpm[0]);
+		KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 0), steps[i].rpm[0]);
+		KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), steps[i].rpm[1]);
+	}
+
+	/* A target from another moment, after firmware took fan 1 back, is no ratio. */
+	t->mode[1] = MACSMC_FAN_MODE_SYSTEM;
+	t->target[1] = FAN_TEST_F5000;
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 5000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 900, 0), 5334);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 5760);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* The ratio holds for the request, whatever userspace does with fan 0. */
+	t->target[0] = FAN_TEST_F2500;
+	t->target[1] = FAN_TEST_F2700;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 3000), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 0), 3848);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 0), 3000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* So does kernel cooling on firmware without an unlock key, as on J714s. */
+	fan_test_direct(test);
+	t->target[0] = FAN_TEST_F2500;
+	t->target[1] = FAN_TEST_F2700;
+	t->hwmon.fan.cooling_state = MACSMC_FAN_STATES / 2;
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 0), 3563);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 3848);
+	t->hwmon.fan.cooling_state = 0;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+}
+
+/* Each fan gets the plain share of its own range in these cases. */
+static void macsmc_fan_test_ratio_none(struct kunit *test)
+{
+	static const struct {
+		bool uneven;
+		u32 target[2];
+		long rpm[2];
+	} cases[] = {
+		/* Other limits, another fan: the share of its own range is right. */
+		{ true, { FAN_TEST_F1350, FAN_TEST_F2700 }, { 3349, 3617 } },
+		{ false, { FAN_TEST_F2500, FAN_TEST_F2500 }, { 3563, 3563 } },
+		/* A target that cannot be read tells nothing. */
+		{ false, { 0, FAN_TEST_F2700 }, { 3563, 3563 } },
+		{ false, { FAN_TEST_F2500, 0 }, { 3563, 3563 } },
+		/* Nor does one outside the limits. */
+		{ false, { FAN_TEST_F1000, FAN_TEST_F2700 }, { 3563, 3563 } },
+		{ false, { FAN_TEST_F6000, FAN_TEST_F2700 }, { 5777, 3563 } },
+	};
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+		t->uneven = cases[i].uneven;
+		t->target[0] = cases[i].target[0];
+		t->target[1] = cases[i].target[1];
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 0), cases[i].rpm[0]);
+		KUNIT_EXPECT_EQ_MSG(test, fan_test_rpm(t, 0), cases[i].rpm[0], "case %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, fan_test_rpm(t, 1), cases[i].rpm[1], "case %d", i);
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+		fan_test_released(test, t);
+	}
+
+	/* Fan 1's limits cannot be read while the SMC still drives both fans. */
+	t->target[0] = FAN_TEST_F2500;
+	t->target[1] = FAN_TEST_F2700;
+	t->fail_read_key = _SMC_KEY("F1Mx");
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 0), 3563);
+	t->fail_read_key = 0;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 0), 3563);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 3563);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+}
+
+/* The SMC's target stays the floor when only its first read works. */
+static void macsmc_fan_test_floor_reread(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	t->target[0] = FAN_TEST_F4000;
+	t->target[1] = FAN_TEST_F4000;
+	t->fail_rereads = true;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), 4000);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 2);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F4000);
+	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F4000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* Also when the target is no use for a ratio: too high, or limits unread. */
+	t->target[0] = FAN_TEST_F6000;
+	t->target[1] = FAN_TEST_F4000;
+	memset(t->target_reads, 0, sizeof(t->target_reads));
+	t->target_writes = 0;
+	t->fail_read_key = _SMC_KEY("F1Mx");
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 1);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	t->fail_read_key = 0;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), 5777);
+	KUNIT_EXPECT_TRUE(test, t->fans[1].kernel);
+	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F4000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* A floor is not kept for the next time the SMC's target cannot be read. */
+	t->fail_rereads = false;
+	t->target[0] = 0;
+	t->target[1] = 0;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), 1792);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 1792);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+}
+
+static void fan_test_floor_targets(struct macsmc_fan_test *t, u32 target)
+{
+	t->target[0] = target;
+	t->target[1] = target;
+	memset(t->target_reads, 0, sizeof(t->target_reads));
+}
+
+/* A lower second read does not reduce the floor, but a full release ends it. */
+static void macsmc_fan_test_floor_lower(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	t->reread = FAN_TEST_F1000;
+	fan_test_floor_targets(t, FAN_TEST_F4000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), 4000);
+	KUNIT_EXPECT_EQ(test, t->target_reads[1], 2);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F4000);
+	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F4000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* The next takeover starts from the SMC's targets of that time. */
+	t->reread = 0;
+	fan_test_floor_targets(t, FAN_TEST_F1000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), 1792);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 1792);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* A noted fan that was never taken over forgets its floor as well. */
+	fan_test_floor_targets(t, FAN_TEST_F4000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 3000), 0);
+	KUNIT_EXPECT_EQ(test, t->fans[1].smc_floor, 4000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->fans[1].smc_floor, 0);
+	fan_test_released(test, t);
+}
+
+/* A fan that cannot be taken over does not cost the next one its floor. */
+static void macsmc_fan_test_floor_sibling_fails(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	t->fail_rereads = true;
+	fan_test_floor_targets(t, FAN_TEST_F4000);
+	t->fail_key = _SMC_KEY("F0Tg");
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), -EIO);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].manual);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 1);
+	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F4000);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* If no fan can be taken over, the floors end with the request. */
+	fan_test_floor_targets(t, FAN_TEST_F4000);
+	t->fail_read_key = _SMC_KEY("F1Mn");
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 100, 0), -EIO);
+	fan_test_released(test, t);
+	t->fail_key = 0;
+	t->fail_read_key = 0;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->fans[1].smc_floor, 0);
+
+	/* The same without an unlock key, when fan 0 never reaches manual mode. */
+	fan_test_direct(test);
+	fan_test_floor_targets(t, FAN_TEST_F4000);
+	t->manual_settle[0] = INT_MAX;
+	t->target_writes = 0;
+	t->hwmon.fan.cooling_state = 1;
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].manual);
+	KUNIT_EXPECT_TRUE(test, t->fans[1].kernel);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 1);
+	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F4000);
+	t->hwmon.fan.cooling_state = 0;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+}
+
+/* A maximum that does not fit the returned int is refused before any write. */
+static void macsmc_fan_test_max_beyond_int(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	t->target[0] = FAN_TEST_F2500;
+	t->target[1] = FAN_TEST_F5000;
+	t->max = FAN_TEST_F2P31;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	fan_test_released(test, t);
+}
+
+/* A wild target must not wrap the ratio and slow a fan at full demand. */
+static void macsmc_fan_test_ratio_overflow(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	for (int i = 0; i < 2; i++) {
+		t->target[0] = FAN_TEST_F2500;
+		t->target[1] = FAN_TEST_F2500;
+		t->target_once[i] = FAN_TEST_F2P56;
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 1000, 0), 5777);
+		KUNIT_EXPECT_EQ_MSG(test, fan_test_rpm(t, 0), 5777, "wild fan %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, fan_test_rpm(t, 1), 5777, "wild fan %d", i);
+		KUNIT_EXPECT_EQ(test, t->fans[i].smc_target, 0);
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+		fan_test_released(test, t);
+	}
+
+	/* The product is checked too, whatever the limits let through. */
+	t->fans[0].smc_target = 2500;
+	t->fans[1].smc_target = 1L << 56;
+	for (int i = 0; i < 2; i++) {
+		t->fans[i].smc_min = 1350;
+		t->fans[i].smc_max = LONG_MAX;
+	}
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_lead(&t->hwmon, &t->fans[1], 5777), 5777);
+	t->fans[1].smc_target = 2700;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_lead(&t->hwmon, &t->fans[1], 5000), 5400);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_lead(&t->hwmon, &t->fans[0], 5000), 5000);
+}
+
+/* The minimum step never keeps a fan with a ratio below its plain share. */
+static void macsmc_fan_test_ratio_step(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	t->target[0] = FAN_TEST_F2500;
+	t->target[1] = FAN_TEST_F2700;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 900, 100), 5334);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 5760);
+	/* The maximum is only 17 rpm away, but the plain share is 5772 rpm. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 999, 100), 5772);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 0), 5772);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 5777);
+
+	/* A small step that leaves both fast enough is still skipped. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 100), 3563);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 3848);
+	t->target_writes = 0;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 510, 100), 3607);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 0);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 0), 3563);
+	KUNIT_EXPECT_EQ(test, fan_test_rpm(t, 1), 3848);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+}
+
 #if IS_ENABLED(CONFIG_THERMAL)
 static void fan_test_cooling_init(struct kunit *test, struct macsmc_fan_test *t)
 {
@@ -3659,6 +4011,14 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_lease),
 	KUNIT_CASE(macsmc_fan_test_watch_retries),
 	KUNIT_CASE(macsmc_fan_test_watch_kernel),
+	KUNIT_CASE(macsmc_fan_test_ratio),
+	KUNIT_CASE(macsmc_fan_test_ratio_none),
+	KUNIT_CASE(macsmc_fan_test_floor_reread),
+	KUNIT_CASE(macsmc_fan_test_floor_lower),
+	KUNIT_CASE(macsmc_fan_test_floor_sibling_fails),
+	KUNIT_CASE(macsmc_fan_test_max_beyond_int),
+	KUNIT_CASE(macsmc_fan_test_ratio_overflow),
+	KUNIT_CASE(macsmc_fan_test_ratio_step),
 #if IS_ENABLED(CONFIG_THERMAL)
 	KUNIT_CASE(macsmc_fan_test_cooling_trips),
 	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
