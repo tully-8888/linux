@@ -511,14 +511,11 @@ static void kvm_pmu_counter_increment(struct kvm_vcpu *vcpu,
 /* Compute the sample period for a given counter value */
 static u64 compute_period(struct kvm_pmc *pmc, u64 counter)
 {
-	u64 val;
-
 	if (kvm_pmc_is_64bit(pmc) && kvm_pmc_has_64bit_overflow(pmc))
-		val = (-counter) & GENMASK(63, 0);
-	else
-		val = (-counter) & GENMASK(31, 0);
+		return -counter;
 
-	return val;
+	/* A zero period disables sampling, losing the next CHAIN event. */
+	return BIT_ULL(32) - lower_32_bits(counter);
 }
 
 /*
@@ -532,15 +529,18 @@ static void kvm_pmu_perf_overflow(struct perf_event *perf_event,
 	struct arm_pmu *cpu_pmu = to_arm_pmu(perf_event->pmu);
 	struct kvm_vcpu *vcpu = kvm_pmc_to_vcpu(pmc);
 	int idx = pmc->idx;
-	u64 period;
+	u64 counter, period;
 
 	cpu_pmu->pmu.stop(perf_event, PERF_EF_UPDATE);
 
 	/*
-	 * Reset the sample period to the architectural limit,
-	 * i.e. the point where the counter overflows.
+	 * As in kvm_pmu_get_pmc_value(), perf counts from the value the
+	 * guest programmed. The stopped event already has an up-to-date
+	 * count, so don't call back into perf to read it.
 	 */
-	period = compute_period(pmc, local64_read(&perf_event->count));
+	counter = __vcpu_sys_reg(vcpu, counter_index_to_reg(idx));
+	counter += local64_read(&perf_event->count);
+	period = compute_period(pmc, counter);
 
 	local64_set(&perf_event->hw.period_left, 0);
 	perf_event->attr.sample_period = period;
@@ -1026,10 +1026,12 @@ u8 kvm_arm_pmu_get_max_counters(struct kvm *kvm)
 
 	/*
 	 * PMUv3 requires that all event counters are capable of counting any
-	 * event, though the same may not be true of non-PMUv3 hardware.
+	 * event, though the same may not be true of non-PMUv3 hardware. Where
+	 * no counter is, still give the guest one event counter.
 	 */
 	if (cpus_have_final_cap(ARM64_WORKAROUND_PMUV3_IMPDEF_TRAPS))
-		return 1;
+		return bitmap_weight(arm_pmu->pmuv3_cntr_mask,
+				     ARMV8_PMU_MAX_GENERAL_COUNTERS) ?: 1;
 
 	/*
 	 * The arm_pmu->cntr_mask considers the fixed counter(s) as well.
