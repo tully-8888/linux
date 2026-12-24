@@ -80,7 +80,30 @@
  * When the last CPU in the system goes idle, then it drops all migrator
  * duties up to the top level of the hierarchy (LVL2 in the example). It
  * then has to make sure, that it arms it's own local hardware timer for
- * the earliest event in the system.
+ * the earliest event in the system. This is not required when another idle
+ * CPU is already armed in time, see section "Idle waker".
+ *
+ *
+ * Idle waker:
+ * -----------
+ *
+ * A single CPU which wakes up for the first event is sufficient when the
+ * hierarchy is completely idle. The top level group keeps track of this CPU and
+ * the expiry it is armed for in tmigr_group::waker and
+ * tmigr_group::waker_expires. A CPU which finds the hierarchy completely idle
+ * arms itself and becomes the waker only when the current waker is not armed
+ * or when it is armed for a later event.
+ *
+ * The waker is armed as long as its tmigr_cpu::wakeup is not KTIME_MAX. Only the
+ * waker itself disarms it:
+ *
+ *  - When it becomes active or unavailable. It evaluates the top level group
+ *    again when it goes idle, if it is the last active CPU then.
+ *
+ *  - When it finds an active CPU in the hierarchy. This CPU might go idle at the
+ *    same time and rely on the waker. Therefore the waker has to give up its
+ *    role under the lock of the top level group before it is disarmed. When the
+ *    hierarchy is completely idle at this point, it stays armed.
  *
  *
  * Lifetime rules:
@@ -541,6 +564,7 @@ static bool tmigr_check_lonely(struct tmigr_group *group)
  *			contain a value != KTIME_MAX even if it was not the
  *			final top level. This is not a problem, as the worst
  *			outcome is a CPU which might wake up a little early.
+ * @tmc:		CPU which is armed for @firstexp
  * @evt:		Pointer to tmigr_event which needs to be queued (of idle
  *			child group)
  * @childmask:		groupmask of child group
@@ -554,6 +578,7 @@ static bool tmigr_check_lonely(struct tmigr_group *group)
 struct tmigr_walk {
 	u64			nextexp;
 	u64			firstexp;
+	struct tmigr_cpu	*tmc;
 	struct tmigr_event	*evt;
 	u8			childmask;
 	bool			remote;
@@ -665,25 +690,90 @@ static u64 tmigr_next_groupevt_expires(struct tmigr_group *group)
 		return evt->nextevt.expires;
 }
 
-/*
- * Returns the expiry of the first event which the idle @tmc has to handle. This
- * is the first event of the top level group when the hierarchy is completely
- * idle. Otherwise it is KTIME_MAX, because the active CPUs also handle the
- * events of the groups which are idle.
- */
-static u64 tmigr_idle_wakeup(struct tmigr_cpu *tmc)
+/* Returns the waker of the top level @group if it is armed and not @tmc itself. */
+static struct tmigr_cpu *tmigr_armed_waker(struct tmigr_group *group,
+					   struct tmigr_cpu *tmc)
 {
-	struct tmigr_group *group = tmc->tmgroup, *parent;
-	u64 firstexp = KTIME_MAX;
+	struct tmigr_cpu *waker = READ_ONCE(group->waker);
+
+	if (!waker || waker == tmc || READ_ONCE(waker->wakeup) == KTIME_MAX)
+		return NULL;
+
+	return waker;
+}
+
+/*
+ * Returns true, when the waker wakes up not later than @expires, so @tmc does
+ * not have to be armed for it.
+ */
+static bool tmigr_waker_in_time(struct tmigr_group *group, struct tmigr_cpu *tmc,
+				u64 expires)
+{
+	return tmigr_armed_waker(group, tmc) &&
+	       READ_ONCE(group->waker_expires) <= expires;
+}
+
+/*
+ * Returns the expiry for which @tmc has to be armed while the top level @group
+ * is idle. This is KTIME_MAX when there is no event or when the waker is armed
+ * in time. Otherwise @tmc becomes the waker and the caller has to store the
+ * returned value in tmigr_cpu::wakeup before it drops @tmc->lock. The other CPUs
+ * ignore the waker as long as tmigr_cpu::wakeup is KTIME_MAX.
+ */
+static u64 tmigr_update_waker(struct tmigr_group *group, struct tmigr_cpu *tmc)
+{
+	u64 firstexp = tmigr_next_groupevt_expires(group);
 
 	lockdep_assert_held(&tmc->lock);
+
+	if (firstexp == KTIME_MAX) {
+		if (group->waker == tmc)
+			WRITE_ONCE(group->waker, NULL);
+		return KTIME_MAX;
+	}
+
+	if (tmigr_waker_in_time(group, tmc, firstexp))
+		return KTIME_MAX;
+
+	WRITE_ONCE(group->waker, tmc);
+	WRITE_ONCE(group->waker_expires, firstexp);
+
+	return firstexp;
+}
+
+static struct tmigr_group *tmigr_top_group(struct tmigr_cpu *tmc)
+{
+	struct tmigr_group *group = tmc->tmgroup, *parent;
 
 	while ((parent = READ_ONCE(group->parent)))
 		group = parent;
 
+	return group;
+}
+
+/*
+ * Returns the expiry of the first event which the idle @tmc has to handle. This
+ * is the first event of the top level group when the hierarchy is completely
+ * idle and the waker is not armed in time. Otherwise it is KTIME_MAX, because
+ * the active CPUs also handle the events of the groups which are idle.
+ */
+static u64 tmigr_idle_wakeup(struct tmigr_cpu *tmc)
+{
+	struct tmigr_group *group = tmigr_top_group(tmc);
+	u64 firstexp = KTIME_MAX;
+
+	lockdep_assert_held(&tmc->lock);
+
 	raw_spin_lock(&group->lock);
+	/*
+	 * The last active CPU updates the state before it takes the lock to look
+	 * for the waker. Either the idle state is visible here or the waker is
+	 * already gone when that CPU looks for it.
+	 */
 	if (tmigr_check_idle(group))
-		firstexp = tmigr_next_groupevt_expires(group);
+		firstexp = tmigr_update_waker(group, tmc);
+	else if (group->waker == tmc)
+		WRITE_ONCE(group->waker, NULL);
 	raw_spin_unlock(&group->lock);
 
 	return firstexp;
@@ -779,7 +869,8 @@ void tmigr_cpu_activate(void)
  * Returns true, if there is nothing to be propagated to the next level
  *
  * @data->firstexp is set to expiry of first global event of the (top level of
- * the) hierarchy, but only when hierarchy is completely idle.
+ * the) hierarchy, but only when hierarchy is completely idle and no other CPU
+ * is armed for it.
  *
  * The child and group states need to be read under the lock, to prevent a race
  * against a concurrent tmigr_inactive_up() run when the last CPU goes idle. See
@@ -916,12 +1007,9 @@ check_toplvl:
 
 		/*
 		 * The top level group is idle and it has to be ensured the
-		 * global timers are handled in time. (This could be optimized
-		 * by keeping track of the last global scheduled event and only
-		 * arming it on the CPU if the new event is earlier. Not sure if
-		 * its worth the complexity.)
+		 * global timers are handled in time.
 		 */
-		data->firstexp = tmigr_next_groupevt_expires(group);
+		data->firstexp = tmigr_update_waker(group, data->tmc);
 	}
 
 	trace_tmigr_update_events(child, group, childstate, groupstate,
@@ -945,13 +1033,14 @@ static bool tmigr_new_timer_up(struct tmigr_group *group,
 
 /*
  * Returns the expiry of the next timer that needs to be handled. KTIME_MAX is
- * returned, if an active CPU will handle all the timer migration hierarchy
- * timers.
+ * returned, if an active CPU or the waker will handle all the timer migration
+ * hierarchy timers.
  */
 static u64 tmigr_new_timer(struct tmigr_cpu *tmc, u64 nextexp)
 {
 	struct tmigr_walk data = { .nextexp = nextexp,
 				   .firstexp = KTIME_MAX,
+				   .tmc = tmc,
 				   .evt = &tmc->cpuevt };
 
 	lockdep_assert_held(&tmc->lock);
@@ -965,7 +1054,7 @@ static u64 tmigr_new_timer(struct tmigr_cpu *tmc, u64 nextexp)
 	WRITE_ONCE(tmc->cpuevt.ignore, false);
 
 	if (tmc->remote)
-		return KTIME_MAX;
+		goto disarm;
 
 	trace_tmigr_cpu_new_timer(tmc);
 
@@ -974,7 +1063,19 @@ static u64 tmigr_new_timer(struct tmigr_cpu *tmc, u64 nextexp)
 	walk_groups(&tmigr_new_timer_up, &data, tmc);
 
 	/* If there is a new first global event, make sure it is handled */
-	return data.firstexp;
+	if (data.firstexp != KTIME_MAX)
+		return data.firstexp;
+
+disarm:
+	/*
+	 * Another CPU handles the event. Make sure that no CPU relies on @tmc
+	 * before it is disarmed. Only @tmc itself can become the waker, so the
+	 * check is fine without the lock.
+	 */
+	if (READ_ONCE(tmigr_top_group(tmc)->waker) != tmc)
+		return KTIME_MAX;
+
+	return tmigr_idle_wakeup(tmc);
 }
 
 static void tmigr_handle_remote_cpu(unsigned int cpu, u64 now,
@@ -1011,8 +1112,11 @@ static void tmigr_handle_remote_cpu(unsigned int cpu, u64 now,
 
 	trace_tmigr_handle_remote_cpu(tmc);
 
+	/*
+	 * tmigr_cpu::wakeup is not touched. If the remote CPU is the waker, it is
+	 * about to wake up for this event and evaluates the next one on its own.
+	 */
 	tmc->remote = true;
-	WRITE_ONCE(tmc->wakeup, KTIME_MAX);
 
 	/* Drop the lock to allow the remote CPU to exit idle */
 	raw_spin_unlock_irq(&tmc->lock);
@@ -1222,10 +1326,9 @@ bool tmigr_requires_handle_remote(void)
 	struct tmigr_cpu *tmc = this_cpu_ptr(&tmigr_cpu);
 	struct tmigr_walk data;
 	unsigned long jif;
-	bool ret = false;
 
 	if (tmigr_is_not_available(tmc))
-		return ret;
+		return false;
 
 	data.now = get_jiffies_update(&jif);
 	data.childmask = tmc->groupmask;
@@ -1247,21 +1350,9 @@ bool tmigr_requires_handle_remote(void)
 
 	/*
 	 * When the CPU is idle, compare @tmc->wakeup with @data.now. The lock
-	 * is required on 32bit architectures to read the variable consistently
-	 * with a concurrent writer. On 64bit the lock is not required because
-	 * the read operation is not split and so it is always consistent.
+	 * is not required because only this CPU changes the variable.
 	 */
-	if (IS_ENABLED(CONFIG_64BIT)) {
-		if (data.now >= READ_ONCE(tmc->wakeup))
-			return true;
-	} else {
-		raw_spin_lock(&tmc->lock);
-		if (data.now >= tmc->wakeup)
-			ret = true;
-		raw_spin_unlock(&tmc->lock);
-	}
-
-	return ret;
+	return data.now >= READ_ONCE(tmc->wakeup);
 }
 
 /**
@@ -1392,6 +1483,7 @@ static u64 __tmigr_cpu_deactivate(struct tmigr_cpu *tmc, u64 nextexp)
 {
 	struct tmigr_walk data = { .nextexp = nextexp,
 				   .firstexp = KTIME_MAX,
+				   .tmc = tmc,
 				   .evt = &tmc->cpuevt,
 				   .childmask = tmc->groupmask };
 
@@ -1451,7 +1543,8 @@ u64 tmigr_cpu_deactivate(u64 nextexp)
  * * KTIME_MAX		- when it is probable that nothing has to be done (not
  *			  the only one in the level 0 group; and if it is the
  *			  only one in level 0 group, but there are more than a
- *			  single group active on the way to top level)
+ *			  single group active on the way to top level; or the
+ *			  waker is armed in time)
  * * nextevt		- when CPU is offline and has to handle timer on its own
  *			  or when on the way to top in every group only a single
  *			  child is active but @nextevt is before the lowest
@@ -1463,7 +1556,7 @@ u64 tmigr_cpu_deactivate(u64 nextexp)
 u64 tmigr_quick_check(u64 nextevt)
 {
 	struct tmigr_cpu *tmc = this_cpu_ptr(&tmigr_cpu);
-	struct tmigr_group *group = tmc->tmgroup;
+	struct tmigr_group *group = tmc->tmgroup, *top;
 
 	if (tmigr_is_not_available(tmc))
 		return nextevt;
@@ -1485,8 +1578,16 @@ u64 tmigr_quick_check(u64 nextevt)
 		 * Thus keep track of the lowest observed expiry.
 		 */
 		nextevt = min_t(u64, nextevt, READ_ONCE(group->next_expiry));
+		top = group;
 		group = group->parent;
 	} while (group);
+
+	/*
+	 * The tick is not programmed later than this forecast. Consider the
+	 * waker to avoid that this CPU wakes up for nothing.
+	 */
+	if (tmigr_waker_in_time(top, tmc, nextevt))
+		return KTIME_MAX;
 
 	return nextevt;
 }
