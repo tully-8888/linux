@@ -796,6 +796,76 @@ static void channels_apply_width_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, channel[3].flags & widths, 0);
 }
 
+/* The link report's channel is the interface's, while the report is good. */
+static void link_channel_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	struct ieee80211_channel channel = {
+		.band = NL80211_BAND_5GHZ,
+		.center_freq = 5220,
+	};
+	struct ieee80211_supported_band band = {
+		.channels = &channel,
+		.n_channels = 1,
+	};
+	struct cfg80211_chan_def chandef;
+	const size_t size = 8 + 4 + 115;
+	u8 *report = wifi->link_status;
+	u8 *link = report + 8 + 4;
+	struct wiphy *wiphy;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	*(struct centauri_t6050_wifi **)wiphy_priv(wiphy) = wifi;
+	wiphy->bands[NL80211_BAND_5GHZ] = &band;
+
+	/* Channel 44 in the 80 MHz block around channel 42. */
+	put_unaligned_le16(268, report + 8);
+	put_unaligned_le16(115, report + 10);
+	link[16] = 42;
+	link[17] = 1;
+	link[18] = 4;
+	KUNIT_ASSERT_TRUE(test, link_channel_read(wiphy, report, size, &chandef));
+	KUNIT_EXPECT_PTR_EQ(test, chandef.chan, &channel);
+	KUNIT_EXPECT_EQ(test, chandef.width, NL80211_CHAN_WIDTH_80);
+	KUNIT_EXPECT_EQ(test, chandef.center_freq1, 5210);
+
+	/* A short report, a short TLV, and a channel the radio lacks. */
+	KUNIT_EXPECT_FALSE(test, link_channel_read(wiphy, report, 7, &chandef));
+	KUNIT_EXPECT_FALSE(test, link_channel_read(wiphy, report, size - 1,
+						   &chandef));
+	put_unaligned_le16(114, report + 10);
+	KUNIT_EXPECT_FALSE(test, link_channel_read(wiphy, report, size, &chandef));
+	put_unaligned_le16(115, report + 10);
+	link[16] = 155;
+	KUNIT_EXPECT_FALSE(test, link_channel_read(wiphy, report, size, &chandef));
+
+	wifi->station_chandef = (struct cfg80211_chan_def){
+		.chan = &channel,
+		.width = NL80211_CHAN_WIDTH_80,
+		.center_freq1 = 5210,
+	};
+	wifi->station_signal_valid = true;
+	wifi->station_signal_at = jiffies;
+	KUNIT_EXPECT_EQ(test, wifi_get_channel(wiphy, &wifi->wdev, 0, &chandef),
+			-ENODATA);
+	wifi->connected = true;
+	memset(&chandef, 0, sizeof(chandef));
+	KUNIT_EXPECT_EQ(test, wifi_get_channel(wiphy, &wifi->wdev, 0, &chandef), 0);
+	KUNIT_EXPECT_PTR_EQ(test, chandef.chan, &channel);
+	KUNIT_EXPECT_EQ(test, chandef.width, NL80211_CHAN_WIDTH_80);
+	KUNIT_EXPECT_EQ(test, chandef.center_freq1, 5210);
+
+	/* No answer from a report that is old and cannot be read again. */
+	wifi->station_signal_at = jiffies - HZ;
+	wifi->transport_paused = true;
+	KUNIT_EXPECT_EQ(test, wifi_get_channel(wiphy, &wifi->wdev, 0, &chandef),
+			-ENODATA);
+	wifi->transport_paused = false;
+	KUNIT_EXPECT_EQ(test, wifi_get_channel(wiphy, &wifi->wdev, 0, &chandef),
+			-ENODATA);
+}
+
 /* Put an entry of 64 bytes for @cookie in @slot of completion ring 15. */
 static void rx_test_completion(struct centauri_t6050_wifi *wifi, u16 slot,
 			       u16 ring, u16 cookie, u32 status)
@@ -931,6 +1001,7 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(refill_tail_test),
 	KUNIT_CASE(drain_late_tail_test),
 	KUNIT_CASE(channels_apply_width_test),
+	KUNIT_CASE(link_channel_test),
 	KUNIT_CASE(data_rx_bad_completion_skipped_test),
 	KUNIT_CASE(data_tx_bad_completion_skipped_test),
 	KUNIT_CASE(s2idle_resume_kick_test),
