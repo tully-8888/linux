@@ -1618,11 +1618,31 @@ static const u8 *channel_entry(const u8 *list, size_t size, int band,
 	return NULL;
 }
 
+/* Only a complete list can establish that a width is unreported. */
+static bool channel_width_listed(const u8 *list, size_t size, int band,
+				 unsigned int width)
+{
+	unsigned int count = size ? list[0] : 0, i;
+
+	if (1 + 4 * count > size)
+		return true;
+	for (i = 0; i < count; i++) {
+		const u8 *entry = list + 1 + 4 * i;
+
+		if ((entry[1] & 3) == band && ((entry[1] >> 2) & 3) == width)
+			return true;
+	}
+	return false;
+}
+
 /*
  * The firmware's list decides which channels exist and how: a band-plan
- * channel it leaves out is disabled, its flags mark the rest, and a width no
- * entry covers is not used. Applied over what cfg80211's regulatory domain
- * set, after every change of it (the notifier) and at bring-up.
+ * channel it leaves out is disabled and its flags mark the rest. A width is
+ * ruled out where the list has that width in the band but no entry for the
+ * channel. In some countries the list has 20 MHz entries only, and the
+ * firmware still joins at 80 MHz there: a width the band never lists stays
+ * as the regulatory domain set it. Applied over what cfg80211's regulatory
+ * domain set, after every change of it (the notifier) and at bring-up.
  */
 static void channels_apply(struct centauri_t6050_wifi *wifi)
 {
@@ -1646,14 +1666,18 @@ static void channels_apply(struct centauri_t6050_wifi *wifi)
 			channel->flags |= IEEE80211_CHAN_NO_IR;
 		if (entry[1] & CHANNEL_RADAR)
 			channel->flags |= IEEE80211_CHAN_RADAR;
-		if (!channel_entry(list, size, band, 1, channel->hw_value))
+		if (channel_width_listed(list, size, band, 1) &&
+		    !channel_entry(list, size, band, 1, channel->hw_value))
 			channel->flags |= IEEE80211_CHAN_NO_HT40;
-		if (!channel_entry(list, size, band, 2, channel->hw_value))
+		if (channel_width_listed(list, size, band, 2) &&
+		    !channel_entry(list, size, band, 2, channel->hw_value))
 			channel->flags |= IEEE80211_CHAN_NO_80MHZ;
-		/* 320 MHz spans two 160 MHz channels: none without 160. */
-		if (!channel_entry(list, size, band, 3, channel->hw_value))
-			channel->flags |= IEEE80211_CHAN_NO_160MHZ |
-					  IEEE80211_CHAN_NO_320MHZ;
+		if (!channel_entry(list, size, band, 3, channel->hw_value)) {
+			if (channel_width_listed(list, size, band, 3))
+				channel->flags |= IEEE80211_CHAN_NO_160MHZ;
+			/* 320 MHz spans two 160 MHz channels the list must have. */
+			channel->flags |= IEEE80211_CHAN_NO_320MHZ;
+		}
 		if (!(channel->flags & IEEE80211_CHAN_DISABLED))
 			counted[band]++;
 	}

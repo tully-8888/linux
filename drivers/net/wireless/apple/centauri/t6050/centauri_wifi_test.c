@@ -732,6 +732,70 @@ static void drain_late_tail_test(struct kunit *test)
 	mutex_unlock(&wifi->lock);
 }
 
+/* Add an entry to the firmware's channel list, as channel_entry() reads it. */
+static void channel_test_add(struct centauri_t6050_wifi *wifi, u8 number,
+			     int band, unsigned int width)
+{
+	u8 *list = wifi->hw_channels;
+	u8 *entry = list + 1 + 4 * list[0]++;
+
+	entry[0] = number;
+	entry[1] = band | width << 2;
+	wifi->hw_channels_blob.size = 1 + 4 * list[0];
+}
+
+/*
+ * A list with 20 MHz entries only rules out no width. With wider entries in a
+ * band, a channel of that band without one loses the width.
+ */
+static void channels_apply_width_test(struct kunit *test)
+{
+	static const struct {
+		enum nl80211_band band;
+		u8 number;
+	} channels[] = {
+		{ NL80211_BAND_5GHZ, 36 },
+		{ NL80211_BAND_5GHZ, 149 },
+		{ NL80211_BAND_5GHZ, 165 },
+		{ NL80211_BAND_6GHZ, 37 },
+	};
+	const u32 widths = IEEE80211_CHAN_NO_HT40 | IEEE80211_CHAN_NO_80MHZ |
+			   IEEE80211_CHAN_NO_160MHZ;
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	struct ieee80211_channel *channel = wifi->channels;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(channels); i++) {
+		channel[i].band = channels[i].band;
+		channel[i].hw_value = channels[i].number;
+	}
+	channel_test_add(wifi, 36, 1, 0);
+	channel_test_add(wifi, 149, 1, 0);
+	channel_test_add(wifi, 37, 2, 0);
+	channels_apply(wifi);
+	KUNIT_EXPECT_EQ(test, channel[0].flags, IEEE80211_CHAN_NO_320MHZ);
+	KUNIT_EXPECT_EQ(test, channel[1].flags, IEEE80211_CHAN_NO_320MHZ);
+	KUNIT_EXPECT_EQ(test, channel[2].flags, IEEE80211_CHAN_DISABLED);
+	KUNIT_EXPECT_EQ(test, channel[3].flags, IEEE80211_CHAN_NO_320MHZ);
+
+	/* An incomplete list cannot establish that a width is unreported. */
+	wifi->hw_channels[0]++;
+	channels_apply(wifi);
+	KUNIT_EXPECT_EQ(test, channel[0].flags & widths, widths);
+	wifi->hw_channels[0]--;
+
+	/* 40, 80 and 160 MHz from channel 36 up; still nothing wide at 6 GHz. */
+	for (i = 0; i < ARRAY_SIZE(channels); i++)
+		channel[i].flags = 0;
+	channel_test_add(wifi, 38, 1, 1);
+	channel_test_add(wifi, 42, 1, 2);
+	channel_test_add(wifi, 50, 1, 3);
+	channels_apply(wifi);
+	KUNIT_EXPECT_EQ(test, channel[0].flags & widths, 0);
+	KUNIT_EXPECT_EQ(test, channel[1].flags & widths, widths);
+	KUNIT_EXPECT_EQ(test, channel[3].flags & widths, 0);
+}
+
 /* Put an entry of 64 bytes for @cookie in @slot of completion ring 15. */
 static void rx_test_completion(struct centauri_t6050_wifi *wifi, u16 slot,
 			       u16 ring, u16 cookie, u32 status)
@@ -866,6 +930,7 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(rx_poll_recheck_test),
 	KUNIT_CASE(refill_tail_test),
 	KUNIT_CASE(drain_late_tail_test),
+	KUNIT_CASE(channels_apply_width_test),
 	KUNIT_CASE(data_rx_bad_completion_skipped_test),
 	KUNIT_CASE(data_tx_bad_completion_skipped_test),
 	KUNIT_CASE(s2idle_resume_kick_test),
