@@ -599,6 +599,8 @@ struct ane_h16_session {
 	unsigned int peer_empty_irqs;
 	u64 gate_last_ns;
 	struct delayed_work gate_work;
+	/* Answers the FREE of a closed program's process pool. */
+	struct work_struct settle_work;
 	/* Firmware phases of the last successful EXECUTE. */
 	struct ane_h16_exec_sample timing;
 	/* Accounted EXECUTEs; the lock lets a reader snapshot them. */

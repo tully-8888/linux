@@ -749,6 +749,7 @@ module_param(execute_depth, uint, 0444);
 MODULE_PARM_DESC(execute_depth, "Maximum concurrent EXECUTEs (1-4, default 2)");
 
 static void h16_gate_work(struct work_struct *work);
+static void h16_settle_work(struct work_struct *work);
 static void h16_export_work(struct work_struct *work);
 
 /* Lifecycle traffic must not interleave with a batch's command arena. */
@@ -801,6 +802,7 @@ static int h16_session_init(struct ane_h16_session *s, struct ane_fw_transport *
 	ane_stats_counters_init(&s->sysfs_ctrs, &s->sysfs_ring, 0);
 	s->sysfs_ring.slots = &s->sysfs_slot;
 	INIT_DELAYED_WORK(&s->gate_work, h16_gate_work);
+	INIT_WORK(&s->settle_work, h16_settle_work);
 	spin_lock_init(&s->export_lock);
 	INIT_LIST_HEAD(&s->exports_done);
 	INIT_LIST_HEAD(&s->deferred_exports);
@@ -906,15 +908,15 @@ static int h16_pool_room(struct ane_h16_session *s, const size_t *lengths,
  * leaves the CREATE stalled and the engine quarantined, and with it every
  * other program of the session. Take the pool before LOAD instead
  * (ane_fw_transport_shared_reserve()), so that without memory or quota the
- * LOAD fails cleanly, before any traffic. A FREE of a torn-down program's
- * pool may still be posted (it can come after the post-UNLOAD settle):
- * serve it and try once more before giving up.
+ * LOAD fails cleanly, before any traffic. The FREE of a torn-down program's
+ * pool may still be on its way (close does not wait for it): serve it and try
+ * once more before giving up.
  */
 static int h16_process_pool(struct ane_h16_session *s)
 {
 	int ret = ane_fw_transport_shared_reserve(s->transport, SZ_2M, ANE_FW_SHARED_EXPP);
 
-	if (ret == -ENOSPC) {
+	if (ret == -ENOSPC || ret == -ENOMEM) {
 		ret = ane_fw_transport_settle(s->transport, s->settle_ns,
 					      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
 		if (ret < 0)
@@ -1606,6 +1608,16 @@ static int h16_process_pool_unlocked(struct ane_h16_session *s, bool unlock_sess
 	mutex_lock(s->lock);
 	t->shared_reserved_count--;
 	t->shared_reserved_bytes -= SZ_2M;
+	if (ret == -ENOMEM) {
+		/* The pool of a program closed just now does as well. */
+		ret = ane_fw_transport_settle(t, s->settle_ns,
+					      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
+		if (ret < 0)
+			return h16_fail(s, ret);
+		if (ane_fw_shared_reusable(t, SZ_2M, ANE_FW_SHARED_EXPP) < t->shared_count)
+			return 0;
+		ret = -ENOMEM;
+	}
 	if (ret) {
 		s->ops->log(s->ctx, "LOAD: no process pool", (u64)-ret, t->shared_count);
 		return ret;
@@ -2780,6 +2792,32 @@ static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
 					(unsigned long)div_u64(now, NSEC_PER_USEC));
 }
 
+/*
+ * Publish/ack and dispatch stay serialized; engine time can overlap. Only the
+ * pause runs unlocked: servicing the mailbox and fault state touches shared
+ * transport state.
+ */
+static void h16_pause(struct ane_h16_session *s, u64 waited_ns)
+{
+	struct ane_fw_transport *t = s->transport;
+
+	if (s->lock && t->ops->service) {
+		t->ops->service(t->ctx);
+		mutex_unlock(s->lock);
+		if (t->ops->pause)
+			t->ops->pause(t->ctx, waited_ns);
+		else
+			ane_fw_poll_pause(waited_ns);
+		mutex_lock(s->lock);
+	} else if (s->lock) {
+		mutex_unlock(s->lock);
+		t->ops->relax(t->ctx, waited_ns);
+		mutex_lock(s->lock);
+	} else {
+		t->ops->relax(t->ctx, waited_ns);
+	}
+}
+
 /* Wait for this request, serving all keys under the session mutex. */
 static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *request,
 			   u64 deadline, struct h16_execute_trace *trace)
@@ -2837,26 +2875,7 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 			break;
 		}
 		t->polls++;
-		/*
-		 * Publish/ack and dispatch stay serialized; engine time can
-		 * overlap. Only the pause runs unlocked: servicing the mailbox
-		 * and fault state touches shared transport state.
-		 */
-		if (s->lock && t->ops->service) {
-			t->ops->service(t->ctx);
-			mutex_unlock(s->lock);
-			if (t->ops->pause)
-				t->ops->pause(t->ctx, now - start);
-			else
-				ane_fw_poll_pause(now - start);
-			mutex_lock(s->lock);
-		} else if (s->lock) {
-			mutex_unlock(s->lock);
-			t->ops->relax(t->ctx, now - start);
-			mutex_lock(s->lock);
-		} else {
-			t->ops->relax(t->ctx, now - start);
-		}
+		h16_pause(s, now - start);
 	}
 	return ret;
 }
@@ -3421,6 +3440,47 @@ int ane_h16_session_stats_show(struct seq_file *m, struct ane_h16_session *s)
 EXPORT_SYMBOL_GPL(ane_h16_session_stats_show);
 
 /*
+ * After UNLOAD the firmware posts FREE for the program's process pool and
+ * waits for the answer. Serve it until the ring was quiet for settle_ns. The
+ * lock is dropped in every pause, so other programs run on. Every command and
+ * EXECUTE serves the same ring while it waits, and so does the stop before
+ * sleep and park, which end this loop.
+ */
+static void h16_settle(struct ane_h16_session *s)
+{
+	u64 limit = max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS);
+	u64 start = h16_now(s), last = start, now;
+	int ret;
+
+	while (!s->asleep && !s->parked && !s->quarantined) {
+		ret = ane_fw_transport_settle(s->transport, 0, 0);
+		if (ret < 0) {
+			h16_fail(s, ret);
+			break;
+		}
+		/* This may have taken the interrupt of the peer's handler. */
+		s->peer_empty_irqs = 0;
+		now = h16_now(s);
+		if (ret)
+			last = now;
+		if (now - last >= s->settle_ns || now - start >= limit)
+			break;
+		/* Nobody waits for this: sleep from the first pause on. */
+		h16_pause(s, now - last + ANE_FW_POLL_SPIN_NS);
+	}
+}
+
+/* Closes that come while this runs share it, or one more run after it. */
+static void h16_settle_work(struct work_struct *work)
+{
+	struct ane_h16_session *s = container_of(work, struct ane_h16_session, settle_work);
+
+	mutex_lock(s->lock);
+	h16_settle(s);
+	mutex_unlock(s->lock);
+}
+
+/*
  * TERMINATE then UNLOAD; once acknowledged, the program's memory goes back
  * to the spares and its commands give their arena back.
  */
@@ -3488,13 +3548,6 @@ int ane_h16_session_close(struct ane_h16_session *s, struct ane_h16_program *p)
 		return h16_fail(s, ret);
 	}
 	s->ops->log(s->ctx, "TERMINATE and UNLOAD", p->key.program, p->key.process);
-	/* Answer the FREE of the process pool while the firmware waits for it. */
-	ret = ane_fw_transport_settle(s->transport, s->settle_ns,
-				      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
-	if (ret < 0) {
-		list_add_tail(&p->node, &s->held);
-		return h16_fail(s, ret);
-	}
 	/*
 	 * The firmware acknowledged TERMINATE and UNLOAD, so it no longer
 	 * reads or writes this program's memory or its commands: later
@@ -3503,6 +3556,11 @@ int ane_h16_session_close(struct ane_h16_session *s, struct ane_h16_program *p)
 	h16_give_back(s, p);
 	h16_record_put(s, p);
 	h16_pool_release(s, mark);
+	/* Only the FREE of the process pool is left to answer. */
+	if (s->lock)
+		queue_work(system_dfl_wq, &s->settle_work);
+	else
+		h16_settle(s);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_close);

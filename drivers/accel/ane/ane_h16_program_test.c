@@ -56,6 +56,8 @@ struct prog_fw {
 	u64 late_uuid;
 	u32 late_program, late_process;
 	unsigned int late_polls;
+	/* Pauses taken while somebody held the session lock. */
+	unsigned int locked_pauses;
 	u64 next_dva;
 	u32 head[ANE_FW_CHANNELS];
 	u32 reports;
@@ -384,6 +386,7 @@ static void fw_relax(void *ctx, u64 waited_ns)
 		return;
 	}
 	f->now += 10;
+	f->locked_pauses += f->s.lock && mutex_is_locked(f->s.lock);
 	if (f->late_uuid && !--f->late_polls) {
 		fw_report(f, f->late_uuid, f->late_program, f->late_process, 3);
 		fw_report(f, f->late_uuid, f->late_program, f->late_process, 1);
@@ -613,6 +616,18 @@ static struct prog_fw *fw_create_family(struct kunit *test, unsigned int family)
 static struct prog_fw *fw_create(struct kunit *test)
 {
 	return fw_create_family(test, 16);
+}
+
+/*
+ * Close from a test that set the session lock and does not hold it. The settle
+ * work ends here, so nothing else drives the fake firmware afterwards.
+ */
+static int fw_close(struct prog_fw *f, struct ane_h16_program *p)
+{
+	int ret = ane_h16_session_close(&f->s, p);
+
+	flush_work(&f->s.settle_work);
+	return ret;
 }
 
 static void snapshot_free(void *snapshot)
@@ -2550,7 +2565,7 @@ static void program_export_test(struct kunit *test)
 	ane_h16_export_put(again);
 
 	spares = f->s.spare_count;
-	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_ASSERT_EQ(test, fw_close(f, p), 0);
 	/* Every region and section went back except the mapped surface. */
 	KUNIT_EXPECT_EQ(test, f->s.spare_count, spares + p->plan.count + ANE_H16_AUX_COUNT - 1);
 	KUNIT_EXPECT_TRUE(test, e->released);
@@ -2563,7 +2578,7 @@ static void program_export_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, fw_load_program(f, &second), 0);
 	for (i = 0; i < second->plan.count; i++)
 		KUNIT_EXPECT_NE(test, second->regions[i].dva, exported.dva);
-	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, second), 0);
+	KUNIT_ASSERT_EQ(test, fw_close(f, second), 0);
 	ane_h16_session_put(&f->s, second);
 
 	/* The last unmap returns it. */
@@ -3588,6 +3603,7 @@ static void program_sleep_gate_test(struct kunit *test)
 
 	/* Reopen: the deferred close runs once, with its firmware traffic. */
 	ane_h16_session_sleep(&f->s, false);
+	flush_work(&f->s.settle_work);
 	KUNIT_EXPECT_FALSE(test, f->s.asleep);
 	KUNIT_EXPECT_GT(test, f->count, sent);
 	KUNIT_EXPECT_GT(test, f->s.spare_count, spares);
@@ -3680,7 +3696,7 @@ static void program_sleep_keeps_program_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
 	/* Same program on the engine: the direct path, no requeue. */
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), 0);
-	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, fw_close(f, p), 0);
 }
 
 /*
@@ -3729,7 +3745,7 @@ static void program_sleep_restart_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_h16_program_lost(&f->s, q));
 	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, q), 0);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), ANE_H16_EXECUTE_FLAG_QUEUED);
-	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, q), 0);
+	KUNIT_EXPECT_EQ(test, fw_close(f, q), 0);
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
@@ -3841,7 +3857,7 @@ static void program_sleep_replay_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->exec_length, exec_length);
 	KUNIT_EXPECT_EQ(test, memcmp(f->exec + 0x34, exec + 0x34, exec_length - 0x34), 0);
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
-	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, fw_close(f, p), 0);
 	ane_h16_session_put(&f->s, p);
 }
 
@@ -3901,7 +3917,7 @@ static void program_sleep_replay_preserves_exported_surface_test(struct kunit *t
 	}
 
 	ane_h16_export_put(exp);
-	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, fw_close(f, p), 0);
 	ane_h16_session_put(&f->s, p);
 	ane_h16_session_flush_exports(&f->s);
 }
@@ -3976,7 +3992,7 @@ static void program_sleep_replay_after_snapshot_freed_test(struct kunit *test)
 	}
 
 	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
-	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, fw_close(f, p), 0);
 	ane_h16_session_put(&f->s, p);
 }
 
@@ -4206,6 +4222,7 @@ static void pipeline_release_programs(void *data)
 	KUNIT_EXPECT_TRUE(f->test, list_empty(&s->programs));
 	KUNIT_EXPECT_TRUE(f->test, list_empty(&s->held));
 	mutex_unlock(s->lock);
+	flush_work(&s->settle_work);
 	ane_h16_session_flush_exports(s);
 }
 
@@ -4766,7 +4783,7 @@ static void program_hung_recovery_test(struct kunit *test)
 
 	KUNIT_EXPECT_FALSE(test, ane_h16_program_lost(&f->s, p));
 	KUNIT_EXPECT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
-	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, fw_close(f, p), 0);
 	KUNIT_EXPECT_EQ(test, f->hung, 1U);
 	ane_h16_session_put(&f->s, p);
 }
@@ -5070,6 +5087,7 @@ static void program_pool_records_restart_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_session_execute(&f->s, b), 0);
 	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, b), 0);
 	mutex_unlock(lock);
+	flush_work(&f->s.settle_work);
 	ane_h16_session_put(&f->s, b);
 	KUNIT_EXPECT_EQ(test, fw_records(f), 0U);
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
@@ -5302,7 +5320,7 @@ static void program_unmap_quarantined_export_test(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
 	KUNIT_ASSERT_EQ(test, ane_h16_session_export(&f->s, p, 0, &exp), 0);
-	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_ASSERT_EQ(test, fw_close(f, p), 0);
 	ane_h16_session_put(&f->s, p);
 
 	/* Fill spares above the keep limit so trimming would unmap if permitted. */
@@ -5622,6 +5640,107 @@ static void program_process_pool_late_free_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_session_execute(&f->s, q), 0);
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 	KUNIT_EXPECT_EQ(test, f->hung, 0U);
+}
+
+/*
+ * The same without memory for another pool: a LOAD right after a close takes
+ * the pool that the outstanding FREE gives back. The second round drops the
+ * session lock around the allocation, as the LOAD ioctls do.
+ */
+static void program_process_pool_late_free_nomem_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p[2] = {}, *q[2] = {};
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	unsigned int i, allocs;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.ops = &fw_session_ops_hung;
+	f->t.native_free = true;
+	f->expp = true;
+	for (i = 0; i < ARRAY_SIZE(p); i++)
+		KUNIT_ASSERT_EQ(test, fw_load_program(f, &p[i]), 0);
+	f->alloc_fail = true;
+	for (i = 0; i < ARRAY_SIZE(p); i++) {
+		/* Torn down, with the FREE held back past the settle. */
+		f->expp = false;
+		KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p[i]), 0);
+		ane_h16_session_put(&f->s, p[i]);
+		f->expp = true;
+		fw_shared_post(f, f->expp_dva[i], 0, 0);
+		f->expp_dva[i] = 0;
+		allocs = f->allocs;
+		if (!i) {
+			ret = fw_load_program(f, &q[i]);
+		} else {
+			f->s.lock = lock;
+			mutex_lock(lock);
+			ret = ane_h16_session_load_unlocked(&f->s, fw_snapshot(test, false, false),
+							    test_aux_ptr, test_aux_size, &q[i]);
+			mutex_unlock(lock);
+			f->s.lock = NULL;
+		}
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, f->allocs, allocs + 1);
+		KUNIT_EXPECT_EQ(test, f->t.shared_count, 2U);
+		KUNIT_EXPECT_EQ(test, ane_h16_session_execute(&f->s, q[i]), 0);
+	}
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	KUNIT_EXPECT_EQ(test, f->hung, 0U);
+}
+
+/*
+ * Close with a session lock returns before the firmware posts the FREE of the
+ * process pool. The settle work answers it and never pauses with the lock
+ * held, so it holds up no other program. It leaves a sleeping session alone.
+ */
+static void program_close_settle_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL, *q = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	u64 start;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->t.native_free = true;
+	f->expp = true;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &q), 0);
+	f->expp = false;
+	f->s.lock = lock;
+
+	mutex_lock(lock);
+	start = f->now;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_LT(test, f->now - start, f->s.settle_ns);
+	KUNIT_EXPECT_TRUE(test, p->released);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_execute(&f->s, q), 0);
+	fw_shared_post(f, f->expp_dva[0], 0, 0);
+	KUNIT_EXPECT_EQ(test, f->t.free_count, 0U);
+	f->locked_pauses = 0;
+	f->s.peer_empty_irqs = ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1;
+	mutex_unlock(lock);
+	flush_work(&f->s.settle_work);
+	KUNIT_EXPECT_EQ(test, f->t.free_count, 1U);
+	KUNIT_EXPECT_GE(test, f->now - start, f->s.settle_ns);
+	KUNIT_EXPECT_EQ(test, f->locked_pauses, 0U);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
+
+	mutex_lock(lock);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, q), 0);
+	fw_shared_post(f, f->expp_dva[1], 0, 0);
+	f->s.asleep = true;
+	mutex_unlock(lock);
+	flush_work(&f->s.settle_work);
+	KUNIT_EXPECT_EQ(test, f->t.free_count, 1U);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	f->s.asleep = false;
+	f->s.lock = NULL;
 }
 
 /*
@@ -5959,6 +6078,7 @@ static void program_rpm_park_wake_replay_test(struct kunit *test)
 	mutex_lock(lock);
 	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, a), 0);
 	mutex_unlock(lock);
+	flush_work(&f->s.settle_work);
 	ane_h16_session_put(&f->s, a);
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
@@ -6006,6 +6126,7 @@ static void program_rpm_s2r_while_parked_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
 	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
 	mutex_unlock(lock);
+	flush_work(&f->s.settle_work);
 	ane_h16_session_put(&f->s, p);
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
@@ -6238,6 +6359,7 @@ static void program_external_surface_pingpong_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, pb), 0);
 	ane_h16_session_put(&f->s, pb);
 	mutex_unlock(lock);
+	flush_work(&f->s.settle_work);
 
 	/* Caller still holds pong; releasing pong returns it via export_work. */
 	ane_h16_session_flush_exports(&f->s);
@@ -6354,6 +6476,7 @@ static void program_external_surface_busy_depth2_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, pb), 0);
 	ane_h16_session_put(&f->s, pb);
 	mutex_unlock(lock);
+	flush_work(&f->s.settle_work);
 	ane_h16_export_put(shared);
 	ane_h16_session_flush_exports(&f->s);
 	f->s.lock = NULL;
@@ -6975,6 +7098,8 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_process_pool_quota_test),
 	KUNIT_CASE(program_process_pool_nomem_test),
 	KUNIT_CASE(program_process_pool_late_free_test),
+	KUNIT_CASE(program_process_pool_late_free_nomem_test),
+	KUNIT_CASE(program_close_settle_test),
 	KUNIT_CASE(program_process_pool_replay_nomem_test),
 	{}
 };

@@ -3456,6 +3456,7 @@ void ane_h16_backend_remove(struct platform_device *pdev)
 	ane_h16_accel_unplug(&h->session);
 	if (READ_ONCE(h->program_ready)) {
 		cancel_delayed_work_sync(&h->session.gate_work);
+		cancel_work_sync(&h->session.settle_work);
 		/* Return released exports; mapped ones stay with their mappings. */
 		flush_work(&h->session.export_work);
 	}
