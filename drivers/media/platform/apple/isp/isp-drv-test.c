@@ -594,6 +594,27 @@ static void isp_test_t8140_peer_doorbell(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell_value, 0x10U);
 }
 
+/* 60 fps from both layouts of the T6050 device trees. */
+static void isp_test_t6050_60fps(struct kunit *test)
+{
+	static const struct isp_preset presets[] = {
+		/* t6050-isp.dtsi */
+		{ .index = 5, .input_dim = { 1920, 2160 },
+		  .crop_size = { 1920, 1080 }, .output_dim = { 1920, 1080 } },
+		/* t6050-j714s.dts */
+		{ .index = 8, .input_dim = { 1520, 1440 },
+		  .crop_offset = { 254, 434 }, .crop_size = { 1012, 570 },
+		  .output_dim = { 1920, 1080 } },
+	};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t6050;
+	for (unsigned int i = 0; i < ARRAY_SIZE(presets); i++)
+		KUNIT_EXPECT_EQ_MSG(test, apple_isp_fast_rate(isp, &presets[i]),
+				    60U, "config %u", presets[i].index);
+}
+
 /*
  * T8132's PMP clock and bandwidth scratch registers must match the established
  * 64-bit MMIO addresses and lie inside the J604/J713 ISP DART DAPF windows
@@ -660,6 +681,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),
+	KUNIT_CASE(isp_test_t6050_60fps),
 	KUNIT_CASE(isp_test_t8132_pmp_scratch),
 	{}
 };
