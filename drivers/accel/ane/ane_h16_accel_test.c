@@ -885,7 +885,7 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, n);
 	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
-	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-sync", 0);
+	n->a.sync_wq = ane_h16_sync_wq_create(2);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
 							n->a.sync_wq), 0);
@@ -971,6 +971,55 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 	dma_fence_put(in4);
 	dma_fence_put(out3);
 	dma_fence_put(out4);
+}
+
+/*
+ * A fenced job that waits for its program does not hold up the fenced job of
+ * another one. Both are ready at once, and a blocking request has the first
+ * program. Without an engine the second job fails; what counts is that it ran.
+ */
+static void ane_h16_exec_sync_overlap_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_h16_load_node *other = ane_h16_load_node(test);
+	struct dma_fence *in, *out1 = NULL, *out2 = NULL;
+	void *in_cpu, *out_cpu;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
+	n->s.transport->ops = &ane_h16_test_submit_transport;
+	other->p.session = &n->s;
+	other->p.created = true;
+	other->p.resource_count = 1;
+	other->f.program = &other->p;
+	n->a.sync_wq = ane_h16_sync_wq_create(2);
+	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
+							n->a.sync_wq), 0);
+
+	in = ane_h16_test_fence_create(test, dma_fence_context_alloc(1), 1);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in, &out1, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &other->f, 1, 0, false, in, &out2,
+						       NULL), 0);
+
+	mutex_lock(n->s.lock);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_acquire(&n->s, &n->p, true), 0);
+	mutex_unlock(n->s.lock);
+	dma_fence_signal(in);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+
+	mutex_lock(n->s.lock);
+	ane_h16_session_release(&n->s, &n->p);
+	mutex_unlock(n->s.lock);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_EQ(test, n->s.active, 0U);
+	dma_fence_put(in);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
 }
 
 struct ane_h16_test_waker {
@@ -1064,7 +1113,7 @@ static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
 	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
 	n->s.ops = &ane_h16_test_wake_ops;
 	n->s.ctx = &w;
-	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-sync", 0);
+	n->a.sync_wq = ane_h16_sync_wq_create(2);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
 							n->a.sync_wq), 0);
@@ -1622,7 +1671,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	 * drops the wake ref, where mutex_is_locked() would observe the
 	 * worker's lock rather than the caller's.
 	 */
-	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-rpm", 0);
+	n->a.sync_wq = ane_h16_sync_wq_create(2);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
@@ -3445,7 +3494,7 @@ static void ane_h16_external_surface_sync_serialize_test(struct kunit *test)
 	mutex_init(&n->s.own_lock);
 	n->s.lock = &n->s.own_lock;
 
-	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-ext-sync", 0);
+	n->a.sync_wq = ane_h16_sync_wq_create(2);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
 							n->a.sync_wq), 0);
@@ -3667,7 +3716,7 @@ static void ane_h16_external_surface_cancel_chain_test(struct kunit *test)
 	mutex_init(&n->s.own_lock);
 	n->s.lock = &n->s.own_lock;
 
-	n->a.sync_wq = alloc_ordered_workqueue("ane-ext-cancel", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	n->a.sync_wq = ane_h16_sync_wq_create(2);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
 							n->a.sync_wq), 0);
@@ -3843,6 +3892,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_dmabuf_sgt_lifetime_test),
 	KUNIT_CASE(ane_h16_exec_sync_uapi_test),
 	KUNIT_CASE(ane_h16_exec_sync_fence_test),
+	KUNIT_CASE(ane_h16_exec_sync_overlap_test),
 	KUNIT_CASE(ane_h16_exec_pad_tail_test),
 	KUNIT_CASE(ane_h16_exec_sync_parked_nonblock_test),
 	KUNIT_CASE(ane_h16_enter_wakes_unlocked_test),

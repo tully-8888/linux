@@ -57,7 +57,7 @@ struct ane_h16_accel {
 	 * resume rewrites the transport, so unlocked readers use this copy.
 	 */
 	const struct ane_fw_platform *soc;
-	/* Ordered queue for H16_EXEC_SYNC. */
+	/* Runs H16_EXEC_SYNC jobs, up to the session's depth at a time. */
 	struct workqueue_struct *sync_wq;
 	/* Async wake queued when an O_NONBLOCK request hits a parked engine. */
 	struct work_struct wake_work;
@@ -2786,6 +2786,16 @@ static struct ane_h16_sysfs *ane_h16_sysfs_add(struct device *dev,
 	return ret ? ERR_PTR(ret) : sys;
 }
 
+/*
+ * Runs up to @depth jobs at a time. Their order comes from the fences each job
+ * waits for and from the bank and surface checks under the session lock, not
+ * from this queue.
+ */
+static struct workqueue_struct *ane_h16_sync_wq_create(unsigned int depth)
+{
+	return alloc_workqueue("ane-h16-sync", WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, depth);
+}
+
 static void ane_h16_sync_wq_destroy(struct drm_device *drm, void *res)
 {
 	destroy_workqueue(res);
@@ -2847,7 +2857,7 @@ ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 		return a;
 	a->session = session;
 	a->soc = session->transport ? session->transport->soc : NULL;
-	a->sync_wq = alloc_ordered_workqueue("ane-h16-sync", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	a->sync_wq = ane_h16_sync_wq_create(session->depth);
 	if (!a->sync_wq)
 		return ERR_PTR(-ENOMEM);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_sync_wq_destroy, a->sync_wq);
