@@ -933,12 +933,19 @@ static u64 tmigr_new_timer(struct tmigr_cpu *tmc, u64 nextexp)
 
 	lockdep_assert_held(&tmc->lock);
 
+	/*
+	 * The event is still ignored if @tmc was active since the last update.
+	 * This has to be changed even if the timers of @tmc are expired remotely
+	 * at the moment. The remote CPU enqueues the event afterwards, but only
+	 * if it is not ignored.
+	 */
+	WRITE_ONCE(tmc->cpuevt.ignore, false);
+
 	if (tmc->remote)
 		return KTIME_MAX;
 
 	trace_tmigr_cpu_new_timer(tmc);
 
-	tmc->cpuevt.ignore = false;
 	data.remote = false;
 
 	walk_groups(&tmigr_new_timer_up, &data, tmc);
