@@ -100,7 +100,8 @@ static void __attribute__((unused)) dcp_fabric_pmp_idle(struct apple_dcp *d) { (
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r) { deactivate_calls++;r->selected=false;return 0; }
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *p) { (void)p; }
 static int gpiod_get_value_cansleep(void *p) { (void)p;return 0; }
-static int dcp_dptx_connect(struct apple_dcp *d,unsigned n) { (void)d;(void)n;return 0; }
+/* No active pipeline here has an HDMI display to go back to. */
+static void dcp_hybrid_back_to_hdmi(struct apple_dcp *d) { assert(!d->hdmi_hpd||!d->active); }
 static bool dcp_typec_route_available(struct apple_dcp_typec_route *r) { return !r->selected; }
 static int dcp_typec_route_activate(struct apple_dcp_typec_route *r,void *x) { (void)x;r->selected=true;return 0; }
 struct tps6598x;

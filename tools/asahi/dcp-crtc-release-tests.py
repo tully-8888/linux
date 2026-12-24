@@ -307,7 +307,8 @@ static bool dcp_typec_fixed_crtcs(void) { return false; }
 static unsigned int dcp_fabric_dpin_slot(unsigned int n) { return n; }
 static void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *p, struct apple_dcp_typec_route **s)
 { (void)p; *s = NULL; }
-static int gpiod_get_value_cansleep(void *g) { (void)g; return 0; }
+/* No pipeline here has an HDMI display to go back to. */
+static void dcp_hybrid_back_to_hdmi(struct apple_dcp *d) { (void)d; }
 static void dcp_typec_pipeline_freed(void) { }
 '''
 

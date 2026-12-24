@@ -9,6 +9,8 @@ CONFIG_DRM_APPLE=y
 CONFIG_DRM_APPLE_KUNIT_TEST=y
 CONFIG_OF_OVERLAY=y
 CONFIG_DEBUG_FS=y
+# The PHY of the HDMI output in dcp-fabric-hdmi-idle-test.c.
+CONFIG_GENERIC_PHY=y
 # The EDID cases in t8152_aux.c.
 CONFIG_TYPEC=y
 CONFIG_MFD_MACSMC=y

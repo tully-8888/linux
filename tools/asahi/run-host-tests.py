@@ -1002,7 +1002,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
     'dcp-hdmi-standby-hold-tests.py': [([], PASS)]
-        + mutations('--mutation', ('mod-delayed-work', 'no-replug-cancel', 'error-is-high'), []),
+        + mutations('--mutation', ('mod-delayed-work', 'no-replug-cancel', 'error-is-high',
+                                     'no-idle-kick'), []),
     'dcp-hdmi-sleep-release-tests.py': [([], PASS)]
         + mutations('--mutation', ('ignore-route', 'ignore-connected', 'no-mark-on-error', 'no-release-on-refusal',
                                      'no-fabric-lock', 'no-reconnect', 'no-reinit',
@@ -1027,7 +1028,8 @@ ASAHI_TESTS = {
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
-                                     'early-pm-register', 'drop-sleep-tested', 'skip-layout-gate'), []),
+                                     'early-pm-register', 'drop-sleep-tested', 'skip-layout-gate',
+                                     'no-phy-put'), []),
     # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
     'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep',

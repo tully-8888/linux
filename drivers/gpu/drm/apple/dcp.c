@@ -882,7 +882,6 @@ static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
 static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp);
 static int dcp_t6041_ext_idle_off(struct apple_dcp *dcp);
 static int dcp_t6041_ext_idle_wake(struct apple_dcp *dcp);
-static void dcp_ext_idle_off_work(struct work_struct *work);
 static void dcp_ext_idle_open(struct apple_dcp *dcp);
 static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake);
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp);
@@ -5039,6 +5038,7 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_disconnect, dcp, port);
 	if (dcp_is_retained_external(dcp)) {
 		ret = dcp_external_disconnect(dcp, false);
 		dcp_fabric_pmp_idle(dcp);
@@ -7053,7 +7053,9 @@ void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 
 	if (hpd > 0 && !READ_ONCE(dcp->hdmi_yielded)) {
 		dcp_boot_scanout_clear_unplugged(dcp);
-		ret = dcp_dptx_connect(dcp, 0);
+		ret = dcp_fabric_hdmi_idle_restore(dcp);
+		if (!ret)
+			ret = dcp_dptx_connect(dcp, 0);
 		if (ret)
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
 	} else if (!hpd) {
@@ -7070,10 +7072,8 @@ void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
  * An HDMI unplug held while the CRTC was off (dcpep_cb_hotplug()): HPD is still low, so the
  * display is gone. Report it as the firmware's unplug would have been.
  */
-static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+static void dcp_hdmi_off_unplug_report(struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     hdmi_off_unplug_wq);
 	struct apple_connector *hdmi;
 	int hpd;
 
@@ -7098,6 +7098,16 @@ static void dcp_hdmi_off_unplug_work(struct work_struct *work)
 		return;
 	dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
 	disconnected_hpd_event(hdmi);
+}
+
+static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_off_unplug_wq);
+
+	dcp_hdmi_off_unplug_report(dcp);
+	/* The connector kept the processor busy until now, and its CRTC is off already. */
+	dcp_ext_idle_kick(dcp);
 }
 
 /*
@@ -7455,7 +7465,11 @@ int dcp_poweron(struct platform_device *pdev)
 		if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
 			/* The converter may blink HPD as it powers up now. */
 			dcp_hdmi_powered_on(dcp);
-			dcp_dptx_connect(dcp, 0);
+			ret = dcp_fabric_hdmi_idle_restore(dcp);
+			if (ret)
+				dev_warn(dcp->dev, "HDMI output not powered again: %d\n", ret);
+			else
+				dcp_dptx_connect(dcp, 0);
 		}
 	}
 
@@ -7829,8 +7843,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
-			if (dcp->t6041_ext_idle)
-				dcp_ext_idle_kick(dcp);
+			dcp_ext_idle_kick(dcp);
 		}
 	}
 	return stop_confirmed;
@@ -8975,7 +8988,7 @@ static int dcp_connector_type_from_dt(struct device_node *np)
  * must be released with the device: a crossbar left selected blocks the next
  * probe's mux_control_select() for good.
  */
-static void dcp_release_fixed_route(void *data)
+VISIBLE_IF_KUNIT void dcp_release_fixed_route(void *data)
 {
 	struct apple_dcp *dcp = data;
 
@@ -9971,6 +9984,7 @@ session_ready:
 	schedule_work(&dcp->dimensions_wq);
 	dcp_enable_typec_work(dcp);
 	av_audiosrv_reports_restart(dcp);
+	dcp_fabric_hdmi_phy_hold(dcp);
 	dcp_ext_idle_open(dcp);
 	if (dcp_ext_idle_capable(dcp))
 		dcp_ext_idle_kick(dcp);
@@ -11560,6 +11574,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	dcp->fixed_phy = dcp->phy;
+	if (dcp->fixed_phy) {
+		/* Registered before the crossbar's release, so it runs after that. */
+		ret = devm_add_action_or_reset(dev, dcp_fabric_hdmi_phy_put, dcp);
+		if (ret)
+			return ret;
+	}
 
 	if (fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	    (fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)) {
@@ -13655,6 +13675,7 @@ void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 	};
 	unsigned int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_quiesce_endpoints, dcp);
 	if (con)
 		flush_work(&con->hotplug_wq);
 	if (port && port != con)
@@ -15146,7 +15167,9 @@ static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 {
 	return dcp_ext_idle_capable(dcp) &&
 	       (!dcp->t6041_ext_idle || !dcp_t6041_ext_idle_busy(dcp)) &&
-	       !dcp_hdmi_ext_idle_busy(dcp) &&
+	       (dcp->fixed_phy_ref || !dcp_hdmi_ext_idle_busy(dcp)) &&
+	       (!dcp->fixed_phy_ref || (!READ_ONCE(dcp->adopted_dptx_release_pending) &&
+					!dcp_fixed_output_in_use(dcp))) &&
 	       !READ_ONCE(dcp->ext_idle_unsupported) &&
 	       !READ_ONCE(dcp->crashed) &&
 	       !IS_ERR_OR_NULL(dcp->rtk) &&
@@ -15160,6 +15183,19 @@ static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 	       !READ_ONCE(dcp->external_running) &&
 	       !dcp->ext_idle_audio_users &&
 	       !(dcp->connector && READ_ONCE(dcp->connector->connected));
+}
+
+/*
+ * The processor still runs, still has nothing to do since the last dcp_ext_idle_kick(), and the
+ * delay that call gave it is over. A worker that already ran when the delay started anew finds
+ * it not due and can leave: the call queued the work again, for the new deadline.
+ */
+bool dcp_ext_idle_due_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	return dcp->ext_idle_state == DCP_EXT_IDLE_ON && dcp->ext_idle_armed &&
+	       time_after_eq(jiffies, dcp->ext_idle_deadline) &&
+	       dcp_ext_idle_eligible(dcp);
 }
 
 static void dcp_ext_idle_open(struct apple_dcp *dcp)
@@ -15331,11 +15367,13 @@ void dcp_ext_idle_kick(struct apple_dcp *dcp)
 	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON || READ_ONCE(dcp->ext_idle_unsupported))
 		return;
 	dcp->ext_idle_armed = true;
+	dcp->ext_idle_deadline = jiffies + msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS);
 	mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,
 			 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
 }
 
-static bool dcp_t6041_ext_idle_settled(struct apple_dcp *dcp)
+/* The firmware has answered every call. Asked with its endpoints' callbacks joined. */
+bool dcp_ext_idle_settled(struct apple_dcp *dcp)
 {
 	struct apple_dcp_afkep *eps[] = { dcp->dptx_controller_ep, dcp->dptxep };
 	unsigned int i;
@@ -15349,34 +15387,43 @@ static bool dcp_t6041_ext_idle_settled(struct apple_dcp *dcp)
 
 DEFINE_FREE(dcp_idle_xbar, struct apple_dcp *, dcp_fabric_release_fixed_xbar_idle(_T))
 
-static void dcp_ext_idle_off_work(struct work_struct *work)
+void dcp_ext_idle_off_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					  struct apple_dcp, ext_idle_wq);
 	/* Drop ext_idle_lock before acquiring the fabric lock as attach does. */
 	struct apple_dcp *release_xbar __free(dcp_idle_xbar) = NULL;
 	ktime_t start = ktime_get();
-	bool defer = false, idle, use_v27;
+	bool busy = false, defer = false, idle, use_v27;
 	int ret;
 
-	if (dcp->t6041_ext_idle) {
+	if (dcp->t6041_ext_idle || dcp->fixed_phy_ref) {
 		/*
 		 * Hotplug and endpoint callbacks can take ext_idle_lock. Join
 		 * them without it, then recheck after any competing attach.
 		 */
 		scoped_guard(mutex, &dcp->ext_idle_lock) {
-			if (dcp->ext_idle_state != DCP_EXT_IDLE_ON ||
-			    !dcp->ext_idle_armed || !dcp_ext_idle_eligible(dcp))
+			if (!dcp_ext_idle_due_locked(dcp))
 				return;
 		}
 		dcp_s2r_ext_quiesce_endpoints(dcp);
 	}
+	if (dcp->fixed_phy_ref) {
+		/* The link's release is a firmware call too: join its callbacks as well. */
+		if (dcp_fabric_hdmi_idle_unlink(dcp))
+			dcp_s2r_ext_quiesce_endpoints(dcp);
+		busy = dcp_fabric_hdmi_idle_release(dcp) != 0;
+	}
 
 	guard(mutex)(&dcp->ext_idle_lock);
-	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON ||
-	    !dcp->ext_idle_armed ||
-	    !dcp_ext_idle_eligible(dcp))
+	if (!dcp_ext_idle_due_locked(dcp))
 		return;
+	if (busy) {
+		mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,
+				 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
+		dev_dbg(dcp->dev, "dcpext idle: HDMI output still in use, deferring\n");
+		return;
+	}
 	use_v27 = dcp_v27_ext_idle_capable(dcp);
 
 	/*
@@ -15459,7 +15506,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		dcp_cec_idle(dcp, true);
 	}
 	if (dcp->t6041_ext_idle) {
-		if (dcp_t6041_ext_idle_busy(dcp) || !dcp_t6041_ext_idle_settled(dcp)) {
+		if (dcp_t6041_ext_idle_busy(dcp) || !dcp_ext_idle_settled(dcp)) {
 			ret = -EBUSY;
 			goto err_defer_darts;
 		}

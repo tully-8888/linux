@@ -185,6 +185,7 @@ void dcp_fabric_pmp_start(struct apple_dcp *dcp);
 #if IS_ENABLED(CONFIG_KUNIT)
 int dcp_pmp_entry_request(const struct device_node *entry, bool on);
 int dcp_hdmi_hpd_value(struct apple_dcp *dcp);
+void dcp_release_fixed_route(void *data);
 #endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
@@ -198,6 +199,11 @@ irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data);
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data);
 void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
 void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp);
+void dcp_fabric_hdmi_phy_hold(struct apple_dcp *dcp);
+void dcp_fabric_hdmi_phy_put(void *data);
+bool dcp_fabric_hdmi_idle_unlink(struct apple_dcp *dcp);
+int dcp_fabric_hdmi_idle_release(struct apple_dcp *dcp);
+int dcp_fabric_hdmi_idle_restore(struct apple_dcp *dcp);
 
 /* DPTX operations supplied by the DCP firmware layer. */
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
@@ -211,6 +217,9 @@ static inline bool dcp_v27_replug_deferred(struct apple_dcp *dcp) { return false
 #endif
 int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);
+void dcp_ext_idle_off_work(struct work_struct *work);
+bool dcp_ext_idle_due_locked(struct apple_dcp *dcp);
+bool dcp_ext_idle_settled(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(const struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
 

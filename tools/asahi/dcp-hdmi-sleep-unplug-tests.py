@@ -44,8 +44,8 @@ MUTATIONS = {
                     '\tif (false && dcp->external_native) {\n'),
     # Release on a failed GPIO read, which cannot establish absence.
     'gpio-error': ('release',
-                   'gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)',
-                   'gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)'),
+                   'dcp_hdmi_hpd_value(dcp) != 0)',
+                   'dcp_hdmi_hpd_value(dcp) > 0)'),
     # Release the HDMI connector while a Type-C display owns the pipeline.
     'ignore-borrowed': ('release',
                         '\tif (dcp->active_typec_route)\n\t\treturn;\n',
@@ -111,6 +111,8 @@ HARNESS = r'''
 #include <stdio.h>
 #define READ_ONCE(x) (x)
 #define dev_info(...) ((void)0)
+#define VISIBLE_IF_KUNIT static
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 struct device { int unused; };
 struct gpio_desc { int level; };
 struct apple_connector { bool connected; };
@@ -294,7 +296,8 @@ def main():
     fabric = (ROOT / FABRIC).read_text()
     parts = {
         'dcp': source,
-        'release': function(fabric, 'dcp_hdmi_release_unplugged_locked'),
+        'release': (function(fabric, 'dcp_hdmi_hpd_value') + '\n' +
+                    function(fabric, 'dcp_hdmi_release_unplugged_locked')),
         'suspend': function(fabric, 'dcp_hdmi_suspend'),
         'resume': function(fabric, 'dcp_hdmi_unplugged_in_sleep'),
     }

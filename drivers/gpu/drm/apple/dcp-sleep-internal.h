@@ -110,6 +110,7 @@ struct dcp_ext272 {
 };
 
 #if IS_ENABLED(CONFIG_KUNIT)
+bool dcp_v27_ext_idle_output(const struct apple_dcp *dcp);
 bool dcp_v27_hdmi_arriving(struct apple_dcp *dcp);
 void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake);
 bool dcp_v27_ext_dark(const struct dcp_v27_sleep *s);

@@ -8,7 +8,9 @@ pipe is powered off by dcp_poweroff() on DPMS off and DRM suspend, so deep
 sleep must route it through dcp_s2r_ext_capable() rather than internal-panel
 dcp_s2r_capable() (which sends set_power_state(0)/D572 and wakes with
 dcp_s2r_display_on()). Internal eDP panels stay on dcp_s2r_capable(), and
-dcp_s2r_pm_register() runs after fixed_phy and Type-C routes are probed.
+dcp_s2r_pm_register() runs after fixed_phy and Type-C routes are probed. The
+probe registers the fixed PHY's cleanup before the crossbar's, so that a
+removal takes the crossbar output down first.
 
 --mutation names a production-code defect that the test matrix must kill.
 """
@@ -63,6 +65,11 @@ MUTATIONS = {
     "early-pm-register": (
         "\tret = dcp_s2r_pm_register(dcp);\n\tif (ret)\n\t\treturn ret;\n\n\tif (!dcp_ext_idle_capable(dcp)) {",
         "\tif (!dcp_ext_idle_capable(dcp)) {",
+    ),
+    # Leave the fixed PHY on after the removal.
+    "no-phy-put": (
+        "\t\tret = devm_add_action_or_reset(dev, dcp_fabric_hdmi_phy_put, dcp);\n",
+        "\t\tret = 0;\n",
     ),
 }
 
@@ -332,6 +339,12 @@ def check_probe_order(source):
     assert phy_pos >= 0 and routes_pos >= 0, "probe missing fixed_phy or route setup"
     if pm_pos < 0 or pm_pos < phy_pos or pm_pos < routes_pos:
         print("FAIL line 1: dcp_s2r_pm_register() must run after fixed_phy and Type-C routes",
+              file=sys.stderr)
+        sys.exit(1)
+    # devres runs the last one registered first.
+    if not phy_pos < probe.find("dcp_fabric_hdmi_phy_put, dcp)") < \
+       probe.find("dcp_release_fixed_route, dcp)"):
+        print("FAIL line 1: a removal must give the fixed PHY back, after the crossbar output",
               file=sys.stderr)
         sys.exit(1)
 

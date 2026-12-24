@@ -1139,8 +1139,13 @@ struct apple_dcp {
 	 * entry points leave its firmware alone (see dcp_ext_link_down()).
 	 */
 	bool ext_relinking;
-	/* T6040 S2R: the fixed HDMI output's DP PHY was given back for the sleep. */
+	/*
+	 * The fixed HDMI output's DP PHY was given back: for a T6040 S2R sleep, or, with
+	 * fixed_phy_ref, while nothing is plugged in.
+	 */
 	bool fixed_phy_off;
+	/* Firmware 27: this driver powers that PHY (dcp_fabric_hdmi_phy_hold()). */
+	bool fixed_phy_ref;
 	/*
 	 * A T6030 external processor in the main DRM device: the kernel starts
 	 * its firmware on first use, its modes come from the attached display.
@@ -1556,6 +1561,8 @@ struct apple_dcp {
 	} ext_idle_power;
 	int ext_idle_err;
 	unsigned int ext_idle_audio_users;
+	/* With ext_idle_armed: until when the last dcp_ext_idle_kick() leaves the processor on */
+	unsigned long ext_idle_deadline;
 	bool ext_idle_armed;
 	bool ext_idle_paused;
 	bool ext_idle_domains_off;

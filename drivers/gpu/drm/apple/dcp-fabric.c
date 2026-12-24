@@ -973,6 +973,90 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return ret;
 }
 
+VISIBLE_IF_KUNIT int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_hpd_value, dcp);
+	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
+}
+
+static int dcp_fixed_phy_on(struct apple_dcp *dcp)
+{
+	int ret;
+
+	ret = phy_init(dcp->fixed_phy);
+	if (ret)
+		return ret;
+	ret = phy_power_on(dcp->fixed_phy);
+	if (ret)
+		phy_exit(dcp->fixed_phy);
+	return ret;
+}
+
+/* A PHY that stays on keeps its init reference too. */
+static int dcp_fixed_phy_stop(struct apple_dcp *dcp)
+{
+	int ret;
+
+	ret = phy_power_off(dcp->fixed_phy);
+	if (!ret)
+		phy_exit(dcp->fixed_phy);
+	return ret;
+}
+
+/*
+ * Firmware 27 finds a display only through a running PHY, so the PHY driver starts the PHY of a
+ * fixed output at probe and keeps it on. Take it over once the session is up, so that it can go
+ * off while nothing is plugged in. Unbinding does not give it back, as the firmware session goes
+ * on; the device's removal does (dcp_fabric_hdmi_phy_put()).
+ */
+void dcp_fabric_hdmi_phy_hold(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->hw.external_processor || !dcp->v27_sleep_transport || !dcp->fixed_phy ||
+	    !dcp->hdmi_hpd_irq || dcp->fixed_phy_ref)
+		return;
+	ret = dcp_fixed_phy_on(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "HDMI PHY not taken over, the output stays on while idle: %d\n",
+			 ret);
+		return;
+	}
+	dcp->fixed_phy_ref = true;
+}
+
+/* The device is gone, and the crossbar output with it: give back a PHY that is still held. */
+void dcp_fabric_hdmi_phy_put(void *data)
+{
+	struct apple_dcp *dcp = data;
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->fixed_phy_ref)
+		return;
+	dcp->fixed_phy_ref = false;
+	/* Off while idle: given back already. */
+	if (dcp->fixed_phy_off)
+		return;
+	ret = dcp_fixed_phy_stop(dcp);
+	if (ret)
+		dev_warn(dcp->dev, "HDMI PHY stays on after the removal: %d\n", ret);
+}
+
+/* A connect needs the PHY running: power on one that dcp_fabric_hdmi_idle_release() gave back. */
+static int dcp_fixed_phy_restore(struct apple_dcp *dcp)
+{
+	int ret;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!dcp->fixed_phy_ref || !dcp->fixed_phy_off)
+		return 0;
+	ret = dcp_fixed_phy_on(dcp);
+	if (!ret)
+		WRITE_ONCE(dcp->fixed_phy_off, false);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -1128,13 +1212,18 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 		 * sink's HPD blinks; the HDMI display waits.
 		 */
 		if (dcp->hdmi_hpd && !READ_ONCE(dcp->hdmi_yielded) &&
-		    gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
+		    dcp_hdmi_hpd_value(dcp) > 0) {
 			dcp->phy = dcp->fixed_phy;
 			dcp->dptx_phy = dcp->fixed_dptx_phy;
 
 			if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 				WRITE_ONCE(dcp->xbar, dcp->fixed_xbar);
-			if (dcp->fixed_xbar && !dcp->fixed_route_selected) {
+			/*
+			 * An output that gave its PHY up while idle comes back as a whole,
+			 * PHY first, when the display connects (dcp_fixed_output_select()).
+			 */
+			if (dcp->fixed_xbar && !dcp->fixed_route_selected &&
+			    !(dcp->fixed_phy_ref && dcp->fixed_phy_off)) {
 				ret = mux_control_select(dcp->fixed_xbar,
 							 dcp->fixed_mux_index);
 				if (ret)
@@ -1280,7 +1369,20 @@ static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port)
 
 static void dcp_typec_pipeline_freed(void);
 static int dcp_fixed_output_select(struct apple_dcp *dcp);
+static bool dcp_hdmi_connect_fixed(void *ctx);
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *port);
+
+/*
+ * A Type-C display has left the pipeline: it goes back to a live HDMI display. The connect starts
+ * the output's PHY and crossbar first, and asks the firmware for nothing if one of them fails.
+ * An HPD line that can't be read shows no display.
+ */
+static void dcp_hybrid_back_to_hdmi(struct apple_dcp *dcp)
+{
+	if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
+	    dcp_hdmi_hpd_value(dcp) > 0)
+		dcp_hdmi_connect_fixed(dcp);
+}
 
 static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)
 {
@@ -1465,7 +1567,7 @@ static bool dcp_typec_move_off_hybrid_locked(struct apple_dcp_typec_port *port,
 	port->owner = to;
 	dcp_typec_port_attach(port);
 	if (to != owner && hyb->active && gpiod_get_value_cansleep(hyb->hdmi_hpd) > 0)
-		dcp_dptx_connect(hyb, 0);
+		dcp_hdmi_connect_fixed(hyb);
 	return to != owner;
 }
 
@@ -1537,7 +1639,7 @@ static void dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
 	if (!connected && !READ_ONCE(dcp->dptxport[0].connected))
 		return;
 
-	if (!dcp->hdmi_hpd || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+	if (!dcp->hdmi_hpd || dcp_hdmi_hpd_value(dcp) != 0)
 		return;
 
 	if (!connected) {
@@ -1590,6 +1692,67 @@ void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_typec_fabric_lock);
 
 	dcp_hdmi_release_unplugged_locked(dcp, "HDMI display unplugged during sleep");
+}
+
+/*
+ * The HDMI port is empty and its processor is about to go idle: give the output back first, its
+ * link, crossbar and PHY, as a Type-C route is when its display goes. This is the link, which an
+ * unplug with the CRTC off leaves connected. True if the firmware was asked to release it: the
+ * caller joins the endpoints' callbacks before dcp_fabric_hdmi_idle_release().
+ */
+bool dcp_fabric_hdmi_idle_unlink(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!READ_ONCE(dcp->dptxport[0].connected))
+		return false;
+	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		if (!dcp_ext_idle_due_locked(dcp) || !dcp_ext_idle_settled(dcp))
+			return false;
+	}
+	dcp_hdmi_release_unplugged_locked(dcp, NULL);
+	return true;
+}
+
+/*
+ * The crossbar output and the PHY, both in use until the firmware has let the link go and has
+ * answered every call, also one the driver gave up on. 0 only with both off: the processor stays
+ * on with either of them. -EBUSY if that can change by itself, also if the processor just isn't
+ * due, as it may be again when the caller looks. An output that fails to go off ends the idling.
+ * ext_idle_lock is held to the end, so that a connect, which wakes the processor first, finds the
+ * output either whole or released (dcp_fabric_hdmi_idle_restore()).
+ */
+int dcp_fabric_hdmi_idle_release(struct apple_dcp *dcp)
+{
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	guard(mutex)(&dcp->ext_idle_lock);
+	if (!dcp_ext_idle_due_locked(dcp) || !dcp_ext_idle_settled(dcp) ||
+	    READ_ONCE(dcp->dptxport[0].connected) || dcp->dptxport[0].release_owed)
+		return -EBUSY;
+	if (dcp->fixed_xbar && dcp->fixed_route_selected) {
+		/* Selecting this same mux again must enable the link clocks anew. */
+		scoped_guard(mutex, &dcp->tb_lock)
+			dcp->direct_xbar_up = NULL;
+		ret = mux_control_deselect(dcp->fixed_xbar);
+		dcp->fixed_route_selected = false;
+		if (ret) {
+			dev_warn(dcp->dev, "HDMI crossbar output not idle, its PHY stays on: %d\n",
+				 ret);
+			WRITE_ONCE(dcp->ext_idle_unsupported, true);
+			return ret;
+		}
+	}
+	if (dcp->fixed_phy_off)
+		return 0;
+	ret = dcp_fixed_phy_stop(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "HDMI PHY stays on while idle: %d\n", ret);
+		WRITE_ONCE(dcp->ext_idle_unsupported, true);
+		return ret;
+	}
+	WRITE_ONCE(dcp->fixed_phy_off, true);
+	return 0;
 }
 
 static void dcp_hdmi_settle_work(struct work_struct *work)
@@ -1669,12 +1832,6 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
  * System sleep, hibernation freeze, and driver unbind restore the request
  * before handing control back to the platform or firmware.
  */
-VISIBLE_IF_KUNIT int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
-{
-	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_hpd_value, dcp);
-	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
-}
-
 VISIBLE_IF_KUNIT int dcp_pmp_entry_request(const struct device_node *entry, bool on)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_pmp_entry_request, entry, on);
@@ -2531,7 +2688,7 @@ static void dcp_rebalance_connect_fixed(void *data)
 {
 	struct dcp_deactivate_context *ctx = data;
 
-	dcp_dptx_connect(ctx->dcp, 0);
+	dcp_hybrid_back_to_hdmi(ctx->dcp);
 }
 
 static const struct dcp_fabric_deactivate_ops dcp_rebalance_deactivate_ops = {
@@ -3172,10 +3329,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 			port->owner = NULL;
 
-			/* The hybrid went back to a live HDMI display. */
-			if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
-			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+			dcp_hybrid_back_to_hdmi(dcp);
 			dcp_typec_pipeline_freed();
 		}
 	}
@@ -3211,9 +3365,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 			port->owner = NULL;
 
-			if (dcp->hdmi_hpd && dcp->active &&
-			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+			dcp_hybrid_back_to_hdmi(dcp);
 			dcp_typec_pipeline_freed();
 		} else if (was_counted && dcp_typec_keep_order()) {
 			/* a stream the plan left dark is gone: plan the rest */
@@ -4729,9 +4881,7 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		WRITE_ONCE(dcp->sleep_v27_torn, true);
 		dev_info(dcp->dev, "tunnel display released for the sleep\n");
 	}
-	if (dcp->hdmi_hpd && dcp->active &&
-	    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-		dcp_dptx_connect(dcp, 0);
+	dcp_hybrid_back_to_hdmi(dcp);
 	dcp_typec_pipeline_freed();
 	return 0;
 }
@@ -5126,6 +5276,28 @@ static bool dcp_typec_follow_lock(bool handoff)
 static void dcp_typec_follow_unlock(bool handoff)
 {
 	mutex_unlock(&dcp_typec_fabric_lock);
+}
+
+/* Before an HDMI connect outside the fabric lock: bring back what the idle output gave up. */
+int dcp_fabric_hdmi_idle_restore(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->fixed_phy_ref)
+		return 0;
+	/* Awake first: from here on dcp_fabric_hdmi_idle_release() leaves the output alone. */
+	ret = dcp_ext_idle_wake(dcp);
+	if (ret)
+		return ret;
+	if (!READ_ONCE(dcp->fixed_phy_off) &&
+	    (!dcp->fixed_xbar || READ_ONCE(dcp->fixed_route_selected)))
+		return 0;
+	/* A modeset connects too, and a holder of the lock can wait for the modeset locks. */
+	if (!dcp_typec_follow_lock(true))
+		return -EBUSY;
+	ret = dcp_fixed_output_select(dcp);
+	dcp_typec_follow_unlock(true);
+	return ret;
 }
 
 static struct apple_dcp_typec_port *
@@ -5528,11 +5700,7 @@ static int dcp_typec_follow_move(struct dcp_typec_follow *follow,
 		}
 	}
 	if (!ret && count == 1) {
-		struct apple_dcp *freed = ctx.slots[0].from->dcp;
-
-		if (freed->hdmi_hpd && freed->active &&
-		    gpiod_get_value_cansleep(freed->hdmi_hpd))
-			dcp_dptx_connect(freed, 0);
+		dcp_hybrid_back_to_hdmi(ctx.slots[0].from->dcp);
 		dcp_typec_route_waiting();
 	}
 	kfree(ctx.slots[0].modes);
@@ -6704,7 +6872,14 @@ static const struct dcp_fabric_fixed_ops dcp_fixed_ops = {
 
 static int dcp_fixed_output_select(struct apple_dcp *dcp)
 {
+	int ret;
+
 	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!dcp->active_typec_route) {
+		ret = dcp_fixed_phy_restore(dcp);
+		if (ret)
+			return ret;
+	}
 	return dcp_fabric_run_fixed(!!dcp->fixed_phy, !!dcp->active_typec_route,
 				    dcp->fixed_xbar && !dcp->fixed_route_selected,
 				    &dcp_fixed_ops, dcp);
@@ -7477,12 +7652,22 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp)
 
 int dcp_typec_test_link(struct platform_device *pdev, bool enabled)
 {
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	int ret;
+
 	guard(mutex)(&dcp_typec_fabric_lock);
-	return enabled ? dcp_dptx_connect_oob(pdev, 0) :
-			 dcp_dptx_disconnect_oob(pdev, 0);
+	if (!enabled)
+		return dcp_dptx_disconnect_oob(pdev, 0);
+	if (dcp->fixed_phy_ref) {
+		ret = dcp_ext_idle_wake(dcp) ?: dcp_fixed_output_select(dcp);
+		if (ret)
+			return ret;
+	}
+	return dcp_dptx_connect_oob(pdev, 0);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 #include "dcp-fabric-topology-test.c"
 #include "dcp-fabric-pmp-test.c"
+#include "dcp-fabric-hdmi-idle-test.c"
 #endif

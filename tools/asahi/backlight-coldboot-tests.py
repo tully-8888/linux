@@ -137,6 +137,7 @@ static void dcp_relink_link_up(int *r,unsigned g,unsigned long j) { (void)r;(voi
 static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 0; }
 static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
 static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
+static int dcp_fabric_hdmi_idle_restore(struct apple_dcp *p) { (void)p;return 0; }
 static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
 static void dcp_hdcp_link_changed(struct apple_dcp *p) { (void)p; }

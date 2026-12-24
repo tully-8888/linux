@@ -44,6 +44,8 @@ def controls(ROOT):
      struct mux_control *xbar,*fixed_xbar;
      /* desktop 26.x hybrid hand-over and dual-pipe state; fw_compat is never desktop here */
      bool peer_starved,typec_narrow,hdmi_yielded;
+     /* no pipeline here powers an HDMI PHY of its own */
+     bool fixed_phy_ref,fixed_phy_off;
      struct apple_dcp_typec_route *active_typec_route,*typec_routes;
      struct connector *connector,*fixed_connector;int connector_type,fixed_connector_type;
      struct mux_control *direct_xbar_up; bool external_native, ext_dead; int fw_compat; unsigned long long tb_generation;
@@ -155,6 +157,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     if 'dcp_fabric_hdmi_converter_idle(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
         # No pipeline in these scenarios has an HDMI converter to power down.
         extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
+    if 'dcp_hdmi_hpd_value(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
+        extra+='    #define VISIBLE_IF_KUNIT static\n    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)\n'
+        extra+=apple_function(ROOT,'dcp_hdmi_hpd_value')
     actual=actual[:pos]+extra+actual[pos:]
     # The fabric core split: availability is the real dcp_fabric_available() over
     # the real ownership (SAFE lease included) and HDMI presence of the pipeline.

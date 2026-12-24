@@ -1063,6 +1063,7 @@ def poweroff_replug(root):
     poweroff = apple_function(root, 'dcp_poweroff')
     assert poweroff, 'dcp_poweroff'
     crtc_poweroff = apple_function(root, 'dcp_crtc_poweroff') or ''
+    idle_kick = apple_function(root, 'dcp_ext_idle_kick')
     keep_dptx = apple_function(root, 'dcp_typec_keep_dptx_on_dpms') or ''
     panel_predicate = apple_function(root, 'dcp_h17g_panel') or ''
     claim = apple_function(root, 'dcp_typec_claim')
@@ -1110,6 +1111,11 @@ struct apple_dcp {
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
  bool t6041_dpms, dpms_stop_ok, t6041_ext_idle;
+ bool ext_idle_initialized, ext_idle_unsupported, ext_idle_armed;
+ int ext_idle_lock;
+ enum { DCP_EXT_IDLE_ON } ext_idle_state;
+ unsigned long ext_idle_deadline;
+ struct delayed_work ext_idle_wq;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1175,12 +1181,19 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
 { disconnects++; d->dptxport[port].connected = false; return 0; }
 static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, int delay)
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
+/* What the real dcp_ext_idle_kick() asks and starts. */
 static int idle_kicks;
-static void dcp_ext_idle_kick(struct apple_dcp *d)
+#define DCP_EXT_IDLE_OFF_DELAY_MS 5000U
+#define system_dfl_wq NULL
+#define msecs_to_jiffies(ms) (ms)
+static unsigned long jiffies = 1000;
+static bool dcp_ext_idle_capable(struct apple_dcp *d)
 {
  assert(!d->dptxport[0].connected && disconnects == 1);
- idle_kicks++;
+ return d->t6041_ext_idle;
 }
+static bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned delay)
+{ (void)wq; (void)delay; w->pending = true; idle_kicks++; return false; }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
@@ -1188,7 +1201,7 @@ static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
 { if (d->typec_cable_connected) d->typec_crtc_off = true; }
 /* The T8142 external-display hold is tested on hardware; here it only has to be reached. */
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
-''' + panel_predicate + '\n' + keep_dptx + '\n' + crtc_poweroff + '\n' + poweroff + r'''
+''' + '\n'.join((panel_predicate, keep_dptx, idle_kick, crtc_poweroff, poweroff)) + r'''
 static struct apple_dcp dcp;
 static struct apple_connector connector;
 static struct platform_device pdev = { .data = &dcp };
@@ -1197,7 +1210,7 @@ static void init(u64 released, u64 claimed)
  dcp = (struct apple_dcp){
   .typec_output = true, .typec_cable_connected = true,
   .typec_unplugs = released, .crtc_unplugs = claimed,
-  .connector = &connector,
+  .connector = &connector, .ext_idle_initialized = true,
  };
  dcp.dptxport[0].available = dcp.dptxport[0].connected = true;
  dcp.typec_reconnect_wq.pending = true;
@@ -1266,6 +1279,8 @@ int main(void)
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
+   assert(dcp.ext_idle_deadline ==
+          (idle_kicks ? jiffies + DCP_EXT_IDLE_OFF_DELAY_MS : 0));
   }
  }
  puts("stale CRTC power-off ownership passed");

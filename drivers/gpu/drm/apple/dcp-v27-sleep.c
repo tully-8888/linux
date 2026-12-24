@@ -1758,6 +1758,9 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		return -EUCLEAN;
 	failed_dark = dcp_v27_external(dcp) && dcp_ext_idle_failed_dark(dcp);
 	idle_dark = dcp_v27_external(dcp) && !failed_dark && dcp_v27_ext_idle_dark(dcp);
+	/* A display plugged in just now, not connected yet, refuses as it does below. */
+	if (idle_dark && dcp_v27_hdmi_arriving(dcp))
+		return dcp_v27_refuse(dcp, "a cable still connected");
 	if (failed_dark || idle_dark) {
 		if (!dcp->sleep_v27) {
 			dcp->sleep_v27 = devm_kzalloc(dcp->dev, sizeof(*s), GFP_KERNEL);
@@ -2145,20 +2148,25 @@ void dcp_v27_dark_replug_owed(struct apple_dcp *dcp)
 	dcp_v27_ext_replug(dcp, true);
 }
 
+/* A USB-C output, or a fixed HDMI output whose PHY this driver can power off and on. */
+VISIBLE_IF_KUNIT bool dcp_v27_ext_idle_output(const struct apple_dcp *dcp)
+{
+	return dcp->fixed_phy_ref ||
+	       (!dcp->fixed_phy && !dcp->hdmi_hpd &&
+		dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA);
+}
+
 bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp)
 {
-	if (!dcp_v27_external(dcp) ||
-	    !dcp_v27_sleep_selected(dcp) ||
-	    !iomfb_v27_sleep_described(dcp) ||
-	    !v27_cycle_power ||
-	    !v27_cycle_disp_rewrite ||
-	    !v27_ext_cycles ||
-	    !apple_sleep_m5_dispext_power_ready(dcp->dev))
-		return false;
-	if (dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA ||
-	    dcp->fixed_phy || dcp->hdmi_hpd)
-		return dcp->hdmi_hpd && dcp->hdmi_hpd_irq;
-	return true;
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_idle_capable, dcp);
+	return dcp_v27_external(dcp) &&
+	       dcp_v27_sleep_selected(dcp) &&
+	       iomfb_v27_sleep_described(dcp) &&
+	       v27_cycle_power &&
+	       v27_cycle_disp_rewrite &&
+	       v27_ext_cycles &&
+	       apple_sleep_m5_dispext_power_ready(dcp->dev) &&
+	       dcp_v27_ext_idle_output(dcp);
 }
 
 int dcp_v27_ext_idle_prepare(struct apple_dcp *dcp)

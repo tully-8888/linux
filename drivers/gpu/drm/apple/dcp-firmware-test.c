@@ -1541,6 +1541,12 @@ static void dcp_v27_sleep_hdmi_plug(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
 	KUNIT_EXPECT_EQ(test, dcp_test_ports_let_go, 1U);
 
+	/* Plugged in now, its connect on the way: that refuses a sleep, and connects it. */
+	dcp_test_hdmi_hpd = 1;
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+
 	/* A plug during the sleep, its interrupt over before the resume. */
 	dcp_test_v27_sleep_off(test, dcp, false);
 	dcp_test_hdmi_hpd = 1;
@@ -1614,6 +1620,76 @@ static void dcp_v27_sleep_hdmi_plug(struct kunit *test)
 	dcp_v27_ext_replug(dcp, true);
 	dcp_v27_ext_replug(dcp, true);
 	KUNIT_EXPECT_EQ(test, dcp_test_hdmi_connects, 1U);
+}
+
+static bool dcp_test_v27_ext_idle_capable(struct apple_dcp *dcp)
+{
+	return true;
+}
+
+/*
+ * A processor behind a fixed HDMI output goes idle only if this driver can power the output's
+ * PHY, and only with nothing plugged in or shown.
+ */
+static void dcp_v27_ext_idle_hdmi(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_output(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ext_idle_output(dcp));
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	dcp->hdmi_hpd_irq = 1;
+	dcp->fixed_phy = (struct phy *)1;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ext_idle_output(dcp));
+	dcp->fixed_phy_ref = true;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_output(dcp));
+
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_capable,
+				   dcp_test_v27_ext_idle_capable);
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level, dcp_test_hdmi_hpd_level);
+	mutex_init(&dcp->ext_idle_lock);
+	guard(mutex)(&dcp->ext_idle_lock);
+	dcp->rtk = (void *)1;
+	dcp->fixed_connector = con;
+	dcp->ext_idle_state = DCP_EXT_IDLE_ON;
+	dcp->ext_idle_armed = true;
+	dcp_test_hdmi_hpd = 0;
+	/* Not before its delay is over */
+	dcp->ext_idle_deadline = jiffies + HZ * 60;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	dcp->ext_idle_deadline = jiffies;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_due_locked(dcp));
+
+	dcp_test_hdmi_hpd = 1;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	dcp_test_hdmi_hpd = -EIO;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	dcp_test_hdmi_hpd = 0;
+	/* No interrupt would report a plug. */
+	dcp->hdmi_hpd_irq = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	dcp->hdmi_hpd_irq = 1;
+	con->connected = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	con->connected = false;
+	dcp->mode_state.valid = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	dcp->mode_state.valid = false;
+	dcp->adopted_dptx_release_pending = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	dcp->adopted_dptx_release_pending = false;
+
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_due_locked(dcp));
+	dcp->ext_idle_armed = false;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
+	dcp->ext_idle_armed = true;
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_due_locked(dcp));
 }
 #endif
 
@@ -2621,6 +2697,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_v27_sleep_hdmi_plug),
+	KUNIT_CASE(dcp_v27_ext_idle_hdmi),
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
 #endif

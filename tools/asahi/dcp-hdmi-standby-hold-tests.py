@@ -6,8 +6,9 @@ The held-unplug branch of dcpep_cb_hotplug() (drivers/gpu/drm/apple/
 iomfb_template.c) and dcp_hdmi_off_unplug_work() (drivers/gpu/drm/apple/dcp.c)
 are extracted unchanged and compiled under ASan and UBSan against a model of
 delayed work on a millisecond clock, a scripted HPD line and a recorder for
-disconnected_hpd_event(). Each case gives the firmware's hotplug callbacks and
-the HPD level over time:
+disconnected_hpd_event(). The connector keeps its processor busy until an
+unplug is reported, so every report must be followed by dcp_ext_idle_kick().
+Each case gives the firmware's hotplug callbacks and the HPD level over time:
 
 - one unplug, HPD low throughout: reported at the 3 s deadline;
 - the same unplug reported again every 2 s with HPD low: still reported at
@@ -26,6 +27,7 @@ the HPD level over time:
   mod-delayed-work   requeue with mod_delayed_work() (each callback moves the deadline)
   no-replug-cancel   drop the cancel on a replug while held
   error-is-high      treat a failed HPD read as HPD high (the unplug is lost)
+  no-idle-kick       leave the idle timer alone after a report
 """
 import argparse
 from pathlib import Path
@@ -55,7 +57,7 @@ def hotplug_branch(src):
 
 
 def function(src, name):
-    m = re.search(rf'^static void {name}\(struct work_struct \*work\)\n\{{\n.*?^\}}\n', src, re.M | re.S)
+    m = re.search(rf'^static void {name}\([^)]*\)\n\{{\n.*?^\}}\n', src, re.M | re.S)
     if not m:
         sys.exit(f'{name}() not found in {DCP}')
     return m.group(0)
@@ -100,6 +102,7 @@ struct apple_dcp {
 static long now;
 static long reported = -1;
 static int reports;
+static int reports_kicked;
 static int (*hpd_at)(long t);
 
 static struct delayed_work *to_delayed_work(struct work_struct *w)
@@ -147,6 +150,12 @@ static void disconnected_hpd_event(struct apple_connector *c)
 		reported = now;
 }
 
+static void dcp_ext_idle_kick(struct apple_dcp *dcp)
+{
+	(void)dcp;
+	reports_kicked = reports;
+}
+
 static void dcp_mode_invalidate(int *s) { (void)s; }
 static void schedule_work(int *w) { (void)w; }
 
@@ -184,6 +193,7 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 	hpd_at = hpd;
 	reported = -1;
 	reports = 0;
+	reports_kicked = 0;
 	for (now = 0; now <= 20000; now++) {
 		for (; i < nev && ev[i].t == now; i++) {
 			u64 c = ev[i].kind == 1;
@@ -203,6 +213,10 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 	if (reported != want || reports != want_reports || dcp.hdmi_off_unplug_wq.pending) {
 		printf("FAIL line %d: %s: reported at %ld ms (%d times), want %ld ms (%d), pending %d\n",
 		       line, name, reported, reports, want, want_reports, dcp.hdmi_off_unplug_wq.pending);
+		return 1;
+	}
+	if (reports_kicked != reports) {
+		printf("FAIL line %d: %s: no idle timer after the report\n", line, name);
 		return 1;
 	}
 	printf("ok %s\n", name);
@@ -238,6 +252,7 @@ MUTATIONS = {
                          'mod_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,'),
     'no-replug-cancel': (IOMFB, '\tif (*connected && READ_ONCE(dcp->hdmi_crtc_off))\n', '\tif (0)\n'),
     'error-is-high': (DCP, '\tif (hpd < 0) {', '\tif (hpd < 0 && 0) {'),
+    'no-idle-kick': (DCP, '\tdcp_ext_idle_kick(dcp);\n', ''),
 }
 
 
@@ -249,7 +264,8 @@ def main():
 
     src = {p: (ROOT / p).read_text() for p in (IOMFB, DCP, INTERNAL)}
     branch = hotplug_branch(src[IOMFB])
-    worker = function(src[DCP], 'dcp_hdmi_off_unplug_work')
+    worker = '\n'.join(function(src[DCP], name) for name in
+                       ('dcp_hdmi_off_unplug_report', 'dcp_hdmi_off_unplug_work'))
     if args.mutation:
         path, old, new = MUTATIONS[args.mutation]
         target = branch if path == IOMFB else worker
