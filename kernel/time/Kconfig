@@ -81,6 +81,17 @@ config TIME_KUNIT_TEST
 
 	  If unsure, say N.
 
+config TIMER_MIGRATION_KUNIT_TEST
+	bool "KUnit test for the timer migration hierarchy" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && SMP && NO_HZ_COMMON
+	default KUNIT_ALL_TESTS
+	help
+	  Enable this option to test which idle CPU wakes up for the global
+	  timers of the other CPUs. The test runs during boot on a private
+	  hierarchy and does not touch the timers of the system.
+
+	  If unsure, say N.
+
 config CONTEXT_TRACKING
 	bool
 

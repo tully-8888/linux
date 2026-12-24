@@ -12268,7 +12268,7 @@ F:	kernel/time/hrtimer.c
 F:	kernel/time/sleep_timeout.c
 F:	kernel/time/timer.c
 F:	kernel/time/timer_list.c
-F:	kernel/time/timer_migration.*
+F:	kernel/time/timer_migration*
 F:	tools/testing/selftests/timers/
 
 HITRON HAC300S PSU DRIVER

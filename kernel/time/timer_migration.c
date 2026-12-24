@@ -2336,3 +2336,7 @@ err:
 	return ret;
 }
 early_initcall(tmigr_init);
+
+#ifdef CONFIG_TIMER_MIGRATION_KUNIT_TEST
+#include "timer_migration_test.c"
+#endif
