@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * J714s external displays: DisplayPort alt mode and USB4 DisplayPort tunnels on all three
- * ports. dcpext0 and dcpext2 drive the DP alt mode and tunnel routes, dcpext1 a third tunnel on
- * any port; dcpext3 is the pair for modes that need two pipelines. dcpext0's routes are in
- * t6050-j714s.dts, as on the J714c that engine drives the HDMI port. Each DCP's routes are the
- * right port (typec0, route@0), the left-front port (typec1, route@1) and the left-back port
- * (typec2, route@2). The left-back routes were added last: connector group 1 gives their
- * connectors the names after the other ports' (DP-7..DP-9), so DP-1..DP-6 keep theirs.
+ * ports. dcpext0, dcpext2 and dcpext3 drive the DP alt mode and tunnel routes, dcpext1 one more
+ * tunnel on any port. A mode that needs two pipelines borrows an engine without a display.
+ * dcpext0 also drives the HDMI port, and its routes are in t6050-j714s.dts. Each DCP's routes are
+ * the right port (typec0, route@0), the left-front port (typec1, route@1) and the left-back port
+ * (typec2, route@2). The left-back routes were added after the others, and dcpext3's after those:
+ * connector group 1 gives the left-back connectors the names after the other ports' (DP-7..DP-9)
+ * and group 2 gives dcpext3's the names after them (DP-10..DP-12), so DP-1..DP-9 keep theirs.
  * Every DCP lists all three ports' PHYs and crossbars. A route whose PHY or crossbar node is
  * disabled is left out. A PHY that is enabled but fails to probe holds every dcpext until
  * deferred probing gives up (about 10 s); they then join the display subsystem as unusable
@@ -20,19 +21,14 @@
 	apple,connector-type = "USB-C";
 	apple,dptx-die = <0>;
 	/*
-	 * A third pipeline for USB4 DP tunnels on every port, so a dock on any
+	 * One more pipeline for USB4 DP tunnels on every port, so a dock on any
 	 * of them can drive three displays as on macOS.
-	 * Routing dcpext1 stops it being a merged-mode peer; dcpext0, dcpext1
-	 * and dcpext2 then pair with dcpext3, so only one display wider than
-	 * one pipeline runs at a time.
 	 * Crossbar source 2 (dispext1 port 0) on all three crossbars follows the
 	 * 2 * dispext pattern of dcpext0 (0) and dcpext2 (4), and the T6040
 	 * dcpext1 (2).
-	 * No mode-switch: hpm0, hpm1 and hpm2 already have TYPEC_MUX_MAX_DEVS
-	 * (3) mode-switch providers each (the ATC PHY, dcpext0 and dcpext2);
-	 * tunnels find the port through the endpoint, not the mux.
-	 * apple,tunnel-only keeps DP alt mode displays off it: only tunnels
-	 * have been driven through it.
+	 * No mode-switch: tunnels find the port through the endpoint, not the
+	 * mux. apple,tunnel-only keeps DP alt mode displays off it: only
+	 * tunnels have been driven through it.
 	 */
 	apple,typec-dptx-phys = <2 1 0>;
 	apple,typec-mux-indices = <2 2 2>;
@@ -146,6 +142,64 @@
 &dcpext3 {
 	apple,connector-type = "USB-C";
 	apple,dptx-die = <0>;
+	/*
+	 * Crossbar source 6: the J714sAP ADT has dp-switch-ufp-endpoint 3 and
+	 * port 0 on dcpext3, and the source is 2 * endpoint + port. The ADT
+	 * gives dcpext0..2 the sources used above and in t6050-j714s.dts.
+	 */
+	apple,typec-dptx-phys = <2 1 0>;
+	apple,typec-mux-indices = <6 6 6>;
+	phys = <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
+		       <&atc2_xbar 4>, <&atc1_dpxbar 0>, <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
+		       <&atc1_dpxbar 3>, <&atc1_dpxbar 4>, <&atc0_dpxbar 0>, <&atc0_dpxbar 1>,
+		       <&atc0_dpxbar 2>, <&atc0_dpxbar 3>, <&atc0_dpxbar 4>;
+	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
+			    "typec0-dpin3", "typec1", "typec1-dpin0", "typec1-dpin1",
+			    "typec1-dpin2", "typec1-dpin3", "typec2", "typec2-dpin0",
+			    "typec2-dpin1", "typec2-dpin2", "typec2-dpin3";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			apple,connector-group = <2>;
+
+			port {
+				dcpext3_right: endpoint {
+					remote-endpoint = <&hpm2_dp3>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			apple,connector-group = <2>;
+
+			port {
+				dcpext3_left: endpoint {
+					remote-endpoint = <&typec1_dp3>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			apple,connector-group = <2>;
+
+			port {
+				dcpext3_left_back: endpoint {
+					remote-endpoint = <&typec2_dp3>;
+				};
+			};
+		};
+	};
 };
 
 &hpm2 {
@@ -163,6 +217,11 @@
 				hpm2_dp2: endpoint@2 {
 					reg = <2>;
 					remote-endpoint = <&dcpext1_right>;
+				};
+
+				hpm2_dp3: endpoint@3 {
+					reg = <3>;
+					remote-endpoint = <&dcpext3_right>;
 				};
 			};
 		};
@@ -185,6 +244,11 @@
 				reg = <2>;
 				remote-endpoint = <&dcpext1_left>;
 			};
+
+			typec1_dp3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_left>;
+			};
 		};
 	};
 };
@@ -204,6 +268,11 @@
 			typec2_dp2: endpoint@2 {
 				reg = <2>;
 				remote-endpoint = <&dcpext1_left_back>;
+			};
+
+			typec2_dp3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_left_back>;
 			};
 		};
 	};
