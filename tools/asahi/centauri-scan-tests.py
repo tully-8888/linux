@@ -906,7 +906,7 @@ def main():
             "stats_query", "stats_session", "stats_refresh_due",
             "query_sta_counters", "query_tx_rate", "query_beacon_stats",
             "query_phy_dump", "query_sta_noise", "fill_station_stats", "wifi_dump_survey",
-            "fill_station",
+            "link_status_refresh", "fill_station",
         )
     )
     shared_prod = "\n\n".join(

@@ -17,6 +17,7 @@
 #include <net/regulatory.h>
 #include <net/sock.h>
 #include "centauri_t6050.h"
+#include "../centauri_channel.h"
 #include "../centauri_eht.h"
 
 #define CR_BASE 0x100000
@@ -187,6 +188,8 @@ struct centauri_t6050_wifi {
 	unsigned long data_tx_completed_at;
 	s8 station_signal;
 	bool station_signal_valid;
+	/* From the same report as the signal; no chan if it names none. */
+	struct cfg80211_chan_def station_chandef;
 	unsigned long station_signal_at, connected_at;
 	struct net_device_stats station_start;
 	/*
@@ -4858,15 +4861,20 @@ static void fill_station_stats(struct centauri_t6050_wifi *wifi,
 	}
 }
 
-static void fill_station(struct centauri_t6050_wifi *wifi, struct station_info *sinfo)
+static void link_status_refresh(struct centauri_t6050_wifi *wifi)
 {
-	struct net_device_stats now;
-
 	if (stats_refresh_due(wifi, wifi->station_signal_at)) {
 		wifi->station_signal_valid = false;
 		wifi->station_signal_at = jiffies;
 		query_link_status(wifi);
 	}
+}
+
+static void fill_station(struct centauri_t6050_wifi *wifi, struct station_info *sinfo)
+{
+	struct net_device_stats now;
+
+	link_status_refresh(wifi);
 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
 			 BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
 			 BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
@@ -4916,6 +4924,30 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	else {
 		ether_addr_copy(mac, wifi->bssid);
 		fill_station(wifi, sinfo);
+	}
+	mutex_unlock(&wifi->lock);
+	return ret;
+}
+
+static int wifi_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
+			    unsigned int link_id, struct cfg80211_chan_def *chandef)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+	int ret = -ENODATA;
+
+	/* A join holds wifi->lock to its end: do not make cfg80211 wait for it. */
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected))
+		return -ENODATA;
+	mutex_lock(&wifi->lock);
+	if (wifi->connected && !READ_ONCE(wifi->stopping)) {
+		link_status_refresh(wifi);
+		/* A scan or transport pause can defer a refresh indefinitely. */
+		if (wifi->station_signal_valid && wifi->station_chandef.chan &&
+		    time_before(jiffies, wifi->station_signal_at + HZ)) {
+			*chandef = wifi->station_chandef;
+			ret = 0;
+		}
 	}
 	mutex_unlock(&wifi->lock);
 	return ret;
@@ -4977,6 +5009,7 @@ static const struct cfg80211_ops wifi_ops = {
 	.set_power_mgmt = wifi_power_mgmt,
 	.get_station = wifi_get_station,
 	.dump_station = wifi_dump_station,
+	.get_channel = wifi_get_channel,
 	.dump_survey = wifi_dump_survey,
 };
 
@@ -5325,6 +5358,21 @@ static int data_start(struct centauri_t6050_wifi *wifi)
 	return 0;
 }
 
+/* The channel in a link report, from the TLV link_signal_read() uses. */
+static bool link_channel_read(struct wiphy *wiphy, const u8 *packet,
+			      size_t size, struct cfg80211_chan_def *chandef)
+{
+	const u8 *link;
+	u16 length;
+
+	if (size < 8)
+		return false;
+	link = cen_find_tlv(packet + 8, size - 8, 268, &length);
+	return link && length >= 115 &&
+	       centauri_link_channel(wiphy, link[16], link[17], link[18],
+				     chandef);
+}
+
 static int query_link_status(struct centauri_t6050_wifi *wifi)
 {
 	size_t size = sizeof(wifi->link_status);
@@ -5333,11 +5381,15 @@ static int query_link_status(struct centauri_t6050_wifi *wifi)
 	if (!wifi->configured)
 		return -ENETDOWN;
 	ret = command_reply(wifi, 20, NULL, 0, wifi->link_status, &size, NULL);
-	if (!ret)
+	if (!ret) {
+		size = min(size, sizeof(wifi->link_status));
 		wifi->station_signal_valid =
-			link_signal_read(wifi->link_status,
-					 min(size, sizeof(wifi->link_status)),
+			link_signal_read(wifi->link_status, size,
 					 &wifi->station_signal);
+		if (!link_channel_read(wifi->wiphy, wifi->link_status, size,
+				       &wifi->station_chandef))
+			wifi->station_chandef.chan = NULL;
+	}
 	wifi->station_signal_at = jiffies;
 	return ret;
 }
