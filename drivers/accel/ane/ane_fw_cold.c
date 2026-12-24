@@ -2244,8 +2244,13 @@ static int ane_fw_alloc_mem(struct ane_fw_backend *b, u64 dva, size_t size,
 		/* The mapping: ane_fw_program_sync() maintains the whole of it. */
 		m->surface.handle = (uintptr_t)m;
 	} else {
+		/*
+		 * Every loaded program takes a contiguous 2 MiB pool here. Without
+		 * the flag the allocator gives up on an order-7 block after one
+		 * round of reclaim and compaction.
+		 */
 		m->surface.cpu = dma_alloc_coherent(b->memory, size, &m->physical,
-						    GFP_KERNEL);
+						    GFP_KERNEL | __GFP_RETRY_MAYFAIL);
 		if (!m->surface.cpu) {
 			kfree(m);
 			return -ENOMEM;
