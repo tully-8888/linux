@@ -718,7 +718,7 @@ struct sk_buff_head { unsigned int len; };
 struct hci_ev_disconn_complete { u8 raw[4]; };
 struct sk_buff { u8 data[64]; u32 len; u8 pkt_type; };
 struct pci_dev { int dev; };
-struct hci_dev { struct { u32 byte_rx, err_rx; } stat; };
+struct hci_dev { struct { u32 byte_rx, err_rx; } stat; void *data; };
 struct cen_bt {
 	struct pci_dev *pdev;
 	struct hci_dev *hdev;
@@ -733,13 +733,14 @@ struct cen_bt {
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
 	bool running, transport_paused, quiescing, faulted;
 	int fault_work;
+	unsigned int cmd_timeouts;
 	bool connection_command_supported, connection_status_pending;
 	u16 sync_pending_wire, sync_pending_orig;
 };
 
 static u16 mock_tail[16];
 static bool advance_rx_tail_on_post, advance_tx_tail_after_tx;
-static unsigned int rx_frames, reschedules;
+static unsigned int rx_frames, reschedules, restarts;
 static struct sk_buff fake_skb;
 
 static void mutex_lock(int *l) { assert(!*l); *l = 1; }
@@ -752,9 +753,22 @@ static bool skb_queue_empty(const struct sk_buff_head *q) { return q->len == 0; 
 static void schedule_work(struct work_struct *w) { (void)w; reschedules++; }
 static int system_freezable_wq;
 #define HZ 100
-static bool queue_delayed_work(int wq, int *w, unsigned long d) { (void)wq; (void)w; (void)d; return true; }
+static bool queue_delayed_work(int wq, int *w, unsigned long d) { (void)wq; (void)w; (void)d; restarts++; return true; }
+#define lockdep_assert_held(l) assert(*(l))
+static void *hci_get_drvdata(struct hci_dev *h) { return h->data; }
+static void bt_dev_err(struct hci_dev *h, const char *fmt, ...) { (void)h; (void)fmt; }
 static u16 cen_tail(struct cen_bt *bt, u16 ring) { (void)bt; return mock_tail[ring]; }
-static int cen_aux_drain(struct cen_bt *bt, bool repost) { (void)bt; (void)repost; return 0; }
+static bool event_during_drain;
+
+static int cen_aux_drain(struct cen_bt *bt, bool repost)
+{
+	(void)bt;
+	if (repost && event_during_drain) {
+		event_during_drain = false;
+		mock_tail[7]++;
+	}
+	return 0;
+}
 static int cen_receive_acl(struct cen_bt *bt, const u8 *d, u32 l) { (void)bt; (void)d; (void)l; return 0; }
 static void cen_le_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
 static void cen_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
@@ -822,13 +836,14 @@ static void reset_bt(void)
 	memset(mock_tail, 0, sizeof(mock_tail));
 	bt.pdev = &pdev;
 	bt.hdev = &hdev;
+	hdev.data = &bt;
 	bt.bar = fake_bar;
 	bt.arena = arena;
 	bt.running = true;
 	bt.rx_post = CEN_RX_SLOTS - 1;
 	bt.le_rx_post = CEN_LE_SLOTS - 1;
 	advance_rx_tail_on_post = advance_tx_tail_after_tx = false;
-	rx_frames = reschedules = 0;
+	rx_frames = reschedules = restarts = 0;
 }
 
 static void put_rx_event(u16 slot)
@@ -871,7 +886,49 @@ int main(void)
 	cen_io_work(&bt.io_work);
 	assert(reschedules == 0);
 
-	puts("PASS: Centauri Bluetooth RX/TX ring drain reschedule");
+	/* 4. Lost commands serve the rings again; any frame in between ends the count. */
+	reset_bt();
+	for (int i = 0; i < 4; i++) {
+		cen_hci_reset(&hdev);
+		assert(bt.running && !restarts && reschedules == 1);
+		put_rx_event(i);
+		mock_tail[7] = i + 1;
+		/* A frame that waits to be read is an answer too. */
+		if (i & 1)
+			cen_hci_reset(&hdev);
+		cen_io_work(&bt.io_work);
+		assert(bt.running && rx_frames == i + 1U);
+		reschedules = 0;
+	}
+
+	/* An event can arrive after I/O starts but before ring 7 is drained. */
+	reset_bt();
+	cen_hci_reset(&hdev);
+	put_rx_event(0);
+	event_during_drain = true;
+	cen_io_work(&bt.io_work);
+	assert(rx_frames == 1 && !bt.cmd_timeouts);
+
+	/* 5. Two unanswered commands in a row, exec still 2: one N1 restart. */
+	cen_hci_reset(&hdev);
+	cen_hci_reset(&hdev);
+	assert(!bt.running && bt.faulted && restarts == 1);
+	cen_hci_reset(&hdev);
+	assert(restarts == 1);
+
+	/* 6. Not while the transport is paused, and not during teardown. */
+	reset_bt();
+	bt.transport_paused = true;
+	cen_hci_reset(&hdev);
+	cen_hci_reset(&hdev);
+	assert(bt.running && !reschedules);
+	bt.transport_paused = false;
+	bt.quiescing = true;
+	cen_hci_reset(&hdev);
+	cen_hci_reset(&hdev);
+	assert(!bt.running && !restarts);
+
+	puts("PASS: Centauri Bluetooth ring drain reschedule and hung firmware");
 	return 0;
 }
 '''
@@ -922,7 +979,7 @@ def main():
     bt_prod = "\n\n".join(
         extract_fn(bt_src, name)
         for name in ("cen_rx_pending", "cen_tx_ready", "cen_rx_consume",
-                     "cen_io_work")
+                     "cen_request_restart", "cen_io_work", "cen_hci_reset")
     )
 
     wifi_variants = [("wifi-production", wifi_prelude + wifi_prod + WIFI_TESTS, 0, None)]
@@ -1018,6 +1075,18 @@ def main():
                 "cen_tx_ready(bt, &bt->txq, 1, CEN_TX_SLOTS, bt->tx_head) ||",
                 "(false && cen_tx_ready(bt, &bt->txq, 1, CEN_TX_SLOTS, bt->tx_head)) ||",
                 "reschedules == 1",
+            ),
+            (
+                "bt-ignores-hung-firmware",
+                "if (bt->cmd_timeouts > 1)",
+                "if (false)",
+                "!bt.running && bt.faulted && restarts == 1",
+            ),
+            (
+                "bt-counts-across-frames",
+                "if (bt->rx_head != tail)\n\t\tbt->cmd_timeouts = 0;",
+                "",
+                "bt.running && !restarts && reschedules == 1",
             ),
         ]
         for name, old, new, expected_msg in bt_controls:
