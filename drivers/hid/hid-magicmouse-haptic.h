@@ -174,13 +174,31 @@ magicmouse_haptic_resolve_waveform(bool spi, u16 usage,
 }
 
 /*
+ * macOS plays this first tone of a Firm press at twice its Medium amplitude, and
+ * raises the others by 5/4 like the strength (feature report 0x22 read back
+ * on an M5 Pro). The last tone of the same press has the same type and
+ * amplitude and does follow the 5/4, so compare the whole record.
+ */
+static inline bool magicmouse_haptic_firm_doubles(const u8 *tone, u16 usage)
+{
+	/* Type, amplitude, delay, duration and frequency from the actuator. */
+	static const u8 doubled[MAGICMOUSE_WF_TONE_LEN] = {
+		0x03, 0x02, 0x22, 0x48, 0x49,
+	};
+
+	return usage == (HID_HP_WAVEFORMPRESS & HID_USAGE) &&
+	       !memcmp(tone, doubled, sizeof(doubled));
+}
+
+/*
  * Fill the strength, duration/softness, and optional per-tone amplitudes of
  * an MTP waveform body before sending it over output report 0x53. Each tone
  * record after the 3-byte header is 5 bytes: type, amplitude, delay, duration,
  * frequency.
  *
  * When @strength is zero, all tones are muted. On Light, normal press tones
- * are silenced and deep tones halved. On Firm, tones follow the strength scaling.
+ * are silenced and deep tones halved. On Firm, tones follow the strength
+ * scaling, except the one magicmouse_haptic_firm_doubles() picks out.
  */
 static inline void magicmouse_haptic_shape_body(u8 *body, size_t len, u16 usage,
 						u8 strength, u8 softness,
@@ -215,7 +233,12 @@ static inline void magicmouse_haptic_shape_body(u8 *body, size_t len, u16 usage,
 			else if (usage == (APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE))
 				body[off + 1] = amp / 2;
 		} else if (level == MAGICMOUSE_CLICK_FIRM) {
-			body[off + 1] = magicmouse_haptic_apply_level(amp, usage, level);
+			if (off == MAGICMOUSE_WF_HDR_LEN &&
+			    magicmouse_haptic_firm_doubles(&body[off], usage))
+				body[off + 1] = amp * 2;
+			else
+				body[off + 1] = magicmouse_haptic_apply_level(amp, usage,
+									      level);
 		}
 	}
 }
