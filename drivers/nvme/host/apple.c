@@ -9,6 +9,7 @@
  * Copyright (c) 2015-2016 HGST, a Western Digital Company.
  */
 
+#include <linux/apple-sep-fv.h>
 #include <linux/async.h>
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
@@ -49,6 +50,7 @@
 #include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/time64.h>
+#include <linux/uuid.h>
 
 #include <kunit/static_stub.h>
 
@@ -245,6 +247,7 @@ static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
 
 #define APPLE_NVME_CRYPTO_KEY_SIZE 64
 #define APPLE_NVME_CRYPTO_DATA_UNIT_SIZE 4096
+static_assert(APPLE_SEP_FV_OPAQUE_KEY_SIZE == APPLE_NVME_CRYPTO_KEY_SIZE);
 
 static inline struct apple_nvme *ctrl_to_apple_nvme(struct nvme_ctrl *ctrl)
 {
@@ -1758,6 +1761,68 @@ static bool apple_nvme_crypto_key_supported(const struct blk_crypto_key *key)
 
 	/* The blk-crypto profile cannot advertise a wrapped key size. */
 	return key->size == APPLE_NVME_CRYPTO_KEY_SIZE;
+}
+
+/*
+ * The AES engine takes only keys that the Secure Enclave wrapped for this boot.
+ * A media key gives both forms blk-crypto works with: the enclave makes it
+ * wrapped for storage, and turns that into the form for the engine. It keeps
+ * no record of the key, and asks for no secret to unwrap it.
+ */
+static int apple_nvme_crypto_generate_key(struct blk_crypto_profile *profile,
+					  u8 lt_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE])
+{
+	uuid_t container;
+	int ret;
+
+	/* Unwrapping does not take the UUID, so nobody has to keep it. */
+	uuid_gen(&container);
+	ret = apple_sep_fv_new_media_key(container.b, lt_key);
+	return ret ?: APPLE_SEP_FV_MEDIA_KEY_SIZE;
+}
+
+static int apple_nvme_crypto_prepare_key(struct blk_crypto_profile *profile,
+					 const u8 *lt_key, size_t lt_key_size,
+					 u8 eph_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE])
+{
+	struct apple_sep_fv_key key;
+	int ret;
+
+	if (lt_key_size != APPLE_SEP_FV_MEDIA_KEY_SIZE)
+		return -EBADMSG;
+
+	ret = apple_sep_fv_unwrap_media_key(lt_key, lt_key_size,
+					    APPLE_SEP_FV_MEDIA_KEY_CLASS, &key);
+	if (ret)
+		return ret == -EACCES ? -EBADMSG : ret;
+
+	/* key.iv is only for tweaks other than the plain data unit number. */
+	memcpy(eph_key, key.opaque, sizeof(key.opaque));
+	memzero_explicit(&key, sizeof(key));
+	return sizeof(key.opaque);
+}
+
+static const struct blk_crypto_ll_ops apple_nvme_crypto_ops = {
+	.generate_key = apple_nvme_crypto_generate_key,
+	.prepare_key = apple_nvme_crypto_prepare_key,
+};
+
+static int apple_nvme_init_crypto(struct apple_nvme *anv)
+{
+	struct blk_crypto_profile *profile = &anv->crypto_profile;
+	int ret;
+
+	ret = devm_blk_crypto_profile_init(anv->dev, profile, 0);
+	if (ret)
+		return ret;
+
+	profile->ll_ops = apple_nvme_crypto_ops;
+	profile->max_dun_bytes_supported = sizeof(u64);
+	profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
+	profile->modes_supported[BLK_ENCRYPTION_MODE_AES_256_XTS] =
+		BIT(ilog2(APPLE_NVME_CRYPTO_DATA_UNIT_SIZE));
+	profile->dev = anv->dev;
+	return 0;
 }
 
 /*
@@ -3811,15 +3876,9 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 		goto out_detach_genpd;
 
 	if (anv->hw->has_lsq_nvmmu) {
-		ret = devm_blk_crypto_profile_init(dev, &anv->crypto_profile, 0);
+		ret = apple_nvme_init_crypto(anv);
 		if (ret)
 			goto out_detach_genpd;
-		anv->crypto_profile.max_dun_bytes_supported = sizeof(u64);
-		anv->crypto_profile.key_types_supported =
-			BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
-		anv->crypto_profile.modes_supported[BLK_ENCRYPTION_MODE_AES_256_XTS] =
-			BIT(ilog2(APPLE_NVME_CRYPTO_DATA_UNIT_SIZE));
-		anv->crypto_profile.dev = dev;
 	}
 
 	/*

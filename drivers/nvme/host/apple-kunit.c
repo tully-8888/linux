@@ -1680,6 +1680,122 @@ static void apple_nvme_test_inline_crypto_key_size(struct kunit *test)
 	}
 }
 
+/* Stands in for the enclave, which knows one media key. */
+struct apple_nvme_test_enclave {
+	u8 container[16];
+	unsigned int calls;
+	int ret;
+};
+
+static int apple_nvme_test_new_media_key(const u8 container_uuid[16], u8 *wrapped)
+{
+	struct apple_nvme_test_enclave *enclave = kunit_get_current_test()->priv;
+
+	enclave->calls++;
+	memcpy(enclave->container, container_uuid, sizeof(enclave->container));
+	if (!enclave->ret)
+		memset(wrapped, 0x5a, APPLE_SEP_FV_MEDIA_KEY_SIZE);
+	return enclave->ret;
+}
+
+static int apple_nvme_test_unwrap_media_key(const u8 *wrapped, size_t wrapped_len,
+					    u32 protection_class,
+					    struct apple_sep_fv_key *key)
+{
+	struct apple_nvme_test_enclave *enclave = kunit_get_current_test()->priv;
+
+	enclave->calls++;
+	memset(key, 0, sizeof(*key));
+	if (enclave->ret)
+		return enclave->ret;
+	if (wrapped_len != APPLE_SEP_FV_MEDIA_KEY_SIZE ||
+	    protection_class != APPLE_SEP_FV_MEDIA_KEY_CLASS ||
+	    memchr_inv(wrapped, 0x5a, wrapped_len))
+		return -EACCES;
+	memset(key->opaque, 0xa5, sizeof(key->opaque));
+	memset(key->iv, 0xff, sizeof(key->iv));
+	return 0;
+}
+
+static struct blk_crypto_profile *
+apple_nvme_test_crypto_profile(struct kunit *test, struct apple_nvme_test_enclave *enclave)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+
+	anv->dev = kunit_device_register(test, "nvme-apple-crypto");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, anv->dev);
+	test->priv = enclave;
+	kunit_activate_static_stub(test, apple_sep_fv_new_media_key,
+				   apple_nvme_test_new_media_key);
+	kunit_activate_static_stub(test, apple_sep_fv_unwrap_media_key,
+				   apple_nvme_test_unwrap_media_key);
+	KUNIT_ASSERT_EQ(test, apple_nvme_init_crypto(anv), 0);
+	return &anv->crypto_profile;
+}
+
+/* A key from the two blk-crypto calls is one that the I/O path takes. */
+static void apple_nvme_test_crypto_wrapped_key(struct kunit *test)
+{
+	struct apple_nvme_test_enclave enclave = {};
+	struct blk_crypto_profile *profile = apple_nvme_test_crypto_profile(test, &enclave);
+	u8 lt_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE] = {};
+	u8 eph_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE] = {};
+	struct blk_crypto_key key;
+	int size, err;
+
+	size = blk_crypto_generate_key(profile, lt_key);
+	KUNIT_ASSERT_EQ(test, size, APPLE_SEP_FV_MEDIA_KEY_SIZE);
+	KUNIT_EXPECT_NOT_NULL(test, memchr_inv(enclave.container, 0,
+					       sizeof(enclave.container)));
+
+	size = blk_crypto_prepare_key(profile, lt_key, size, eph_key);
+	KUNIT_ASSERT_EQ(test, size, APPLE_NVME_CRYPTO_KEY_SIZE);
+	KUNIT_EXPECT_NULL(test, memchr_inv(eph_key, 0xa5, size));
+	KUNIT_EXPECT_NULL(test, memchr_inv(eph_key + size, 0, sizeof(eph_key) - size));
+
+	err = blk_crypto_init_key(&key, eph_key, size,
+				  BLK_CRYPTO_KEY_TYPE_HW_WRAPPED,
+				  BLK_ENCRYPTION_MODE_AES_256_XTS, 8, 4096,
+				  BLK_CRYPTO_CFG_ALLOW_HW);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_crypto_key_supported(&key));
+	KUNIT_EXPECT_EQ(test, enclave.calls, 2);
+}
+
+static void apple_nvme_test_crypto_wrapped_key_refused(struct kunit *test)
+{
+	static const size_t bad_sizes[] = { 0, 39, 41, BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE };
+	struct apple_nvme_test_enclave enclave = {};
+	struct blk_crypto_profile *profile = apple_nvme_test_crypto_profile(test, &enclave);
+	u8 lt_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE];
+	u8 eph_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE] = {};
+	int i;
+
+	/* No media key has another size: the enclave is not asked. */
+	memset(lt_key, 0x5a, sizeof(lt_key));
+	for (i = 0; i < ARRAY_SIZE(bad_sizes); i++)
+		KUNIT_EXPECT_EQ_MSG(test, blk_crypto_prepare_key(profile, lt_key,
+								 bad_sizes[i], eph_key),
+				    -EBADMSG, "size %zu", bad_sizes[i]);
+	KUNIT_EXPECT_EQ(test, enclave.calls, 0);
+
+	/* The enclave refuses a key that was altered. */
+	lt_key[0] ^= 1;
+	KUNIT_EXPECT_EQ(test, blk_crypto_prepare_key(profile, lt_key,
+						     APPLE_SEP_FV_MEDIA_KEY_SIZE, eph_key),
+			-EBADMSG);
+	KUNIT_EXPECT_EQ(test, enclave.calls, 1);
+
+	/* Without the enclave nothing is said about the key. */
+	lt_key[0] ^= 1;
+	enclave.ret = -ENODEV;
+	KUNIT_EXPECT_EQ(test, blk_crypto_prepare_key(profile, lt_key,
+						     APPLE_SEP_FV_MEDIA_KEY_SIZE, eph_key),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, blk_crypto_generate_key(profile, lt_key), -ENODEV);
+	KUNIT_EXPECT_NULL(test, memchr_inv(eph_key, 0, sizeof(eph_key)));
+}
+
 /* Synthetic bytes only. No controller, SEP or live request is involved. */
 static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
 {
@@ -1941,6 +2057,8 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_crashlog_refused),
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap_memory),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
+	KUNIT_CASE(apple_nvme_test_crypto_wrapped_key),
+	KUNIT_CASE(apple_nvme_test_crypto_wrapped_key_refused),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
