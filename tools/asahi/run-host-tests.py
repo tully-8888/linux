@@ -1801,6 +1801,9 @@ ASAHI_TESTS = {
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't6050-usb3-lpm-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-atc0-lpm', 'drop-atc1-lpm'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't6000-j316s-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-sleep-status', 'drop-pinctrl-skip', 'drop-hpm-ssps',
                                    'drop-edac-wake-latched', 'drop-edac-event-logs'),

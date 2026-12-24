@@ -2529,6 +2529,7 @@
 		interrupts = <AIC_IRQ 0 1419 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&usb0_dart 0>, <&usb0_dart1 1>;
 		power-domains = <&ps_atc0_usb>;
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
