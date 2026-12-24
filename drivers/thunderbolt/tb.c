@@ -277,8 +277,21 @@ static int tb_enable_clx(struct tb_switch *sw)
 	if (tb_switch_depth(sw) != 1)
 		return 0;
 
+	/* Releasing DMA and DP tunnels during CIO prepare must leave the link in CL0. */
+	if (tcm->cio_prepared && !tcm->cio_changed)
+		return 0;
+
 	/* Bi-directional HiFi (non-USB4 routers, see tb_enable_tmu()) does not support CL states. */
 	if ((sw->tb->nhi->quirks & QUIRK_TMU_HIFI_BI) && !tb_switch_is_usb4(sw))
+		return 0;
+
+	/*
+	 * A host router whose firmware runs its TMU takes them as macOS gives them: once the
+	 * enhanced TMU mode is set, and not while the link is asymmetric.
+	 */
+	if (tb_switch_tmu_host_managed(sw) &&
+	    (!sw->clx_ready || sw->tmu.mode != TB_SWITCH_TMU_MODE_MEDRES_ENHANCED_UNI ||
+	     sw->link_width > TB_LINK_WIDTH_DUAL))
 		return 0;
 
 	/*
@@ -307,9 +320,10 @@ static int tb_enable_clx(struct tb_switch *sw)
  *
  * This can be used to figure out whether the link was setup by us or the
  * boot firmware so we don't accidentally enable them if they were not
- * enabled during discovery.
+ * enabled during discovery. Return a negative error if a link failed
+ * to leave its CL states, so callers do not start a width change or DMA.
  */
-static bool tb_disable_clx(struct tb_switch *sw)
+static int tb_disable_clx(struct tb_switch *sw)
 {
 	bool disabled = false;
 
@@ -317,10 +331,12 @@ static bool tb_disable_clx(struct tb_switch *sw)
 		int ret;
 
 		ret = tb_switch_clx_disable(sw);
+		if (ret < 0) {
+			tb_sw_warn(sw, "failed to disable CL states\n");
+			return ret;
+		}
 		if (ret > 0)
 			disabled = true;
-		else if (ret < 0)
-			tb_sw_warn(sw, "failed to disable CL states\n");
 
 		sw = tb_switch_parent(sw);
 	} while (sw);
@@ -468,6 +484,30 @@ reenable:
 		return ret;
 
 	return tb_switch_tmu_enable(sw);
+}
+
+/* Use the same TMU and CL ordering at enumeration and after a wake. */
+static void tb_configure_link_pm(struct tb_switch *sw, bool discovery)
+{
+	bool managed = tb_switch_tmu_host_managed(sw);
+	int ret;
+
+	if (discovery)
+		tb_sw_dbg(sw, "discovery, not touching CL states\n");
+	else if (!managed && tb_enable_clx(sw))
+		tb_sw_warn(sw, "failed to enable CL states\n");
+
+	ret = tb_enable_tmu(sw);
+	if (ret)
+		tb_sw_warn(sw, "failed to enable TMU\n");
+
+	/* Configuration valid follows the TMU, even on hosts that enable CL states first. */
+	sw->clx_ready = !tb_switch_configuration_valid(sw) && !ret;
+	if (managed && !discovery && tb_enable_clx(sw))
+		tb_sw_warn(sw, "failed to enable CL states\n");
+
+	if (tb_switch_cio_pm_roles(sw))
+		tb_sw_warn(sw, "failed to set the PM roles of its link\n");
 }
 
 static void tb_switch_discover_tunnels(struct tb_switch *sw,
@@ -1205,7 +1245,10 @@ static int tb_configure_asym(struct tb *tb, struct tb_port *src_port,
 		 * transition taking place.
 		 */
 		if (!clx_disabled) {
-			clx = tb_disable_clx(sw);
+			ret = tb_disable_clx(sw);
+			if (ret < 0)
+				return ret;
+			clx = ret;
 			clx_disabled = true;
 		}
 
@@ -1323,7 +1366,10 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 
 		/* Disable CL states before doing any transitions */
 		if (!clx_disabled) {
-			clx = tb_disable_clx(sw);
+			ret = tb_disable_clx(sw);
+			if (ret < 0)
+				return ret;
+			clx = ret;
 			clx_disabled = true;
 		}
 
@@ -1336,8 +1382,11 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 		}
 	}
 
-	/* Re-enable CL states if they were previosly enabled */
-	if (clx)
+	/*
+	 * A host-managed link cannot use CL states while asymmetric.
+	 * Reconsider them once the link is symmetric again.
+	 */
+	if (clx || (clx_disabled && tb_switch_tmu_host_managed(sw)))
 		tb_enable_clx(sw);
 
 	return ret;
@@ -1502,27 +1551,7 @@ static void tb_scan_port(struct tb_port *port)
 	 */
 	tb_retimer_scan(port, true);
 
-	/*
-	 * CL0s and CL1 are enabled and supported together.
-	 * Silently ignore CLx enabling in case CLx is not supported.
-	 */
-	if (discovery)
-		tb_sw_dbg(sw, "discovery, not touching CL states\n");
-	else if (tb_enable_clx(sw))
-		tb_sw_warn(sw, "failed to enable CL states\n");
-
-	if (tb_enable_tmu(sw))
-		tb_sw_warn(sw, "failed to enable TMU\n");
-
-	/*
-	 * Configuration valid needs to be set after the TMU has been
-	 * enabled for the upstream port of the router so we do it here.
-	 */
-	tb_switch_configuration_valid(sw);
-
-	/* TEST (J714s): then the link's PM roles, where macOS gives them. */
-	if (tb_switch_cio_pm_roles(sw))
-		tb_sw_warn(sw, "failed to set the PM roles of its link\n");
+	tb_configure_link_pm(sw, discovery);
 
 	/* Scan upstream retimers */
 	tb_retimer_scan(upstream_port, true);
@@ -3793,7 +3822,11 @@ static int tb_approve_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
 	 * When tunneling DMA paths the link should not enter CL states
 	 * so disable them now.
 	 */
-	tb_disable_clx(sw);
+	ret = tb_disable_clx(sw);
+	if (ret < 0) {
+		mutex_unlock(&tb->lock);
+		return ret;
+	}
 
 	tunnel = tb_tunnel_alloc_dma(tb, nhi_port, dst_port, transmit_path,
 				     transmit_ring, receive_path, receive_ring);
@@ -4709,17 +4742,7 @@ static void tb_restore_children(struct tb_switch *sw)
 	if (sw->is_unplugged)
 		return;
 
-	if (tb_enable_clx(sw))
-		tb_sw_warn(sw, "failed to re-enable CL states\n");
-
-	if (tb_enable_tmu(sw))
-		tb_sw_warn(sw, "failed to restore TMU configuration\n");
-
-	tb_switch_configuration_valid(sw);
-
-	/* TEST (J714s): then the link's PM roles, where macOS gives them after a wake. */
-	if (tb_switch_cio_pm_roles(sw))
-		tb_sw_warn(sw, "failed to restore the PM roles of its link\n");
+	tb_configure_link_pm(sw, false);
 
 	tb_switch_for_each_port(sw, port) {
 		if (!tb_port_has_remote(port) && !port->xdomain)
@@ -5269,5 +5292,28 @@ void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port)
 	ev->retry = TB_BW_ALLOC_RETRIES;
 	INIT_DELAYED_WORK(&ev->work, tb_handle_dp_bandwidth_request);
 	tb_handle_dp_bandwidth_request(&ev->work.work);
+}
+
+/* Enable the CL states of the link that leads to @sw. */
+int tb_test_cm_enable_clx(struct tb_switch *sw)
+{
+	return tb_enable_clx(sw);
+}
+
+/* Set @sw and its link up again as a resume does. */
+void tb_test_cm_restore(struct tb_switch *sw)
+{
+	tb_restore_children(sw);
+}
+
+/* Widen the links from @in to @out for @bandwidth (Mb/s) more, and narrow them again. */
+int tb_test_cm_configure_asym(struct tb_port *in, struct tb_port *out, int bandwidth)
+{
+	return tb_configure_asym(in->sw->tb, in, out, 0, bandwidth);
+}
+
+int tb_test_cm_configure_sym(struct tb_port *in, struct tb_port *out)
+{
+	return tb_configure_sym(in->sw->tb, in, out, false);
 }
 #endif

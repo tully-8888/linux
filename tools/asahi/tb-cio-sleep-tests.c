@@ -49,6 +49,7 @@ static inline void tb_warn(void *tb, const char *fmt, ...)
 	(void)fmt;
 }
 #define tb_tunnel_info(t, ...) ((void)(t))
+#define tb_sw_warn(s, ...) ((void)(s))
 struct tb_port;
 static bool dock_lost;
 /* Gone since the router resume: the dock, and the host router itself. */
@@ -198,6 +199,9 @@ static struct tb_tunnel tunnels[2];
 static struct tb_nhi nhi;
 static int fault, nth, ops, writes, hop_writes, drained, adapters, resumes, reads,
 	allocated, pm_roles, saves;
+/* The CL states of the link to the device router, on as its enumeration leaves them */
+#define CLX_ALL 7
+static int clx;
 static bool ctl, physical, clients_awake, uid_wrong;
 #define list_for_each_entry(t, h, m) for ((t) = *(h), (void)sizeof(#m); (t); (t) = (t)->next)
 #define list_for_each_entry_safe(t, n, h, m) \
@@ -495,6 +499,8 @@ static int tb_sw_read(struct tb_switch *s, void *value, int space, int off, int 
 static void tb_restore_children(struct tb_switch *s)
 {
 	assert(physical && ctl);
+	if (!child.is_unplugged)
+		clx = CLX_ALL;
 }
 static void tb_switch_enter_redrive(struct tb_switch *s)
 {
@@ -508,6 +514,7 @@ static int tb_switch_suspend_cio(struct tb_switch *s)
 {
 	/* A host with macOS's frames leaves its PCIe and USB3 hops as they are. */
 	assert(ctl && (nhi.quirks & QUIRK_CIO_MACOS_FRAMES ? !drained : drained));
+	assert(!clx);
 	return fail(5) ? -EIO : 0;
 }
 static int router_sleep(struct tb_nhi *n)
@@ -548,6 +555,28 @@ static int tb_switch_cio_pm_roles(struct tb_switch *s)
 	assert(physical && ctl && s == &child && cm.hotplug_active && !cm.cio_prepared);
 	pm_roles++;
 	return fail(11) ? -EIO : 0;
+}
+
+/* After them. As the real one, it returns the CL states it disabled. */
+static int tb_switch_clx_disable(struct tb_switch *s)
+{
+	int disabled = clx;
+
+	assert(physical && ctl && s == &child && cm.hotplug_active && !cm.cio_prepared);
+	assert(pm_roles);
+	if (fail(13))
+		return -EIO;
+	clx = 0;
+	return disabled;
+}
+
+static int tb_enable_clx(struct tb_switch *s)
+{
+	assert(physical && ctl && tb.lock && s == &child && !s->is_unplugged);
+	if (fail(14))
+		return -EIO;
+	clx = CLX_ALL;
+	return 0;
 }
 void tb_cio_sleep_complete(struct tb *t);
 /*
@@ -861,6 +890,7 @@ static void setup(void)
 	cm.groups[0].release_work.pending = true;
 	fault = ops = writes = hop_writes = drained = adapters = resumes = reads = 0;
 	pm_roles = saves = 0;
+	clx = CLX_ALL;
 	nth = 1;
 	physical = ctl = clients_awake = true;
 	uid_wrong = dock_lost = false;
@@ -907,6 +937,7 @@ static void complete(void)
 	       !cm.cio_bw_pending);
 	for (int i = 0; i < 2; i++)
 		assert(!paths[i].sleep_hops && !tunnels[i].sleep_paused);
+	assert(child.is_unplugged || clx == CLX_ALL);
 }
 static const struct replay_case {
 	int peer_error;
@@ -1104,6 +1135,26 @@ int main(void)
 	assert(tb_cio_sleep_prepare(&tb) == -EIO && pm_roles == 1);
 	assert(!allocated && !cm.cio_prepared && cm.hotplug_active && !cm.cio_dp_released);
 	assert(cm.groups[0].release_work.pending);
+	cases++;
+	/* So does one that does not leave its CL states: they are still on. */
+	setup();
+	inject(13, 1);
+	assert(tb_cio_sleep_prepare(&tb) == -EIO && pm_roles == 1 && clx == CLX_ALL);
+	assert(!allocated && !cm.cio_prepared && cm.hotplug_active && !cm.cio_dp_released);
+	assert(cm.groups[0].release_work.pending);
+	cases++;
+	/* Leaving them is no refusal, with no tunnel to prepare either; nothing slept, on again. */
+	setup();
+	cm.tunnel_list = NULL;
+	assert(!tb_cio_sleep_prepare(&tb) && cm.cio_prepared && !clx);
+	complete();
+	cases++;
+	/* A link that does not take them back stays in CL0: complete goes on. */
+	setup();
+	assert(!tb_cio_sleep_prepare(&tb) && !clx);
+	inject(14, 1);
+	tb_cio_sleep_complete(&tb);
+	assert(!clx && !cm.cio_prepared && cm.hotplug_active && cm.dp_tunnel_pending);
 	cases++;
 	/* A host router with no state to save sleeps, and wakes as from a cold start. */
 	setup();

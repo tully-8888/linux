@@ -262,8 +262,8 @@ static int tb_switch_pm_secondary_resolve(struct tb_switch *sw)
  *
  * TEST (T6050, J714s): the roles tb_switch_clx_enable() gives a link before it enables its
  * CL states: the router's upstream lane adapter PM secondary, the parent's lane adapter PM
- * primary. For a host whose routers stay out of CL states (%QUIRK_NO_CLX) but sleep in
- * place with the roles macOS gives them. The CL states are not touched.
+ * primary. For a link that stays out of CL states, on a host whose routers sleep in place
+ * with the roles macOS gives them. The CL states are not touched.
  *
  * Return: %0 on success, negative errno otherwise.
  */
@@ -611,6 +611,32 @@ int tb_switch_clx_macos_cycle(struct tb_switch *sw)
 	return ret;
 }
 
+/*
+ * A host router whose firmware runs its TMU takes CL states as macOS writes them (see
+ * tb_clx_macos_steps): CL0s on both ends of the link, then CL1 and CL2 on both ends, the
+ * host's end first each time. They go in the opposite order.
+ */
+static int tb_switch_clx_set_staged(struct tb_switch *sw, unsigned int clx, bool enable)
+{
+	static const unsigned int stages[] = { TB_CL0S, TB_CL1 | TB_CL2 };
+	struct tb_port *down = tb_switch_downstream_port(sw);
+	struct tb_port *up = tb_upstream_port(sw);
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(stages); i++) {
+		unsigned int stage = stages[enable ? i : ARRAY_SIZE(stages) - 1 - i] & clx;
+
+		if (!stage)
+			continue;
+		ret = tb_port_clx_set(down, stage, enable);
+		if (!ret)
+			ret = tb_port_clx_set(up, stage, enable);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int tb_switch_mask_clx_objections(struct tb_switch *sw)
 {
 	int up_port = sw->config.upstream_port_number;
@@ -720,6 +746,20 @@ int tb_switch_clx_enable(struct tb_switch *sw, unsigned int clx)
 	if (!up_clx_support || !down_clx_support)
 		return -EOPNOTSUPP;
 
+	if (tb_switch_tmu_host_managed(sw)) {
+		/* Such a host is only known to take all three states, on both ends. */
+		if (!tb_port_clx_macos_supported(down) || !tb_port_clx_macos_supported(up))
+			return -EOPNOTSUPP;
+		ret = tb_switch_clx_set_staged(sw, clx, true);
+		if (ret) {
+			/* Off again on each end that still answers */
+			tb_port_clx_disable(down, clx);
+			tb_port_clx_disable(up, clx);
+			return ret;
+		}
+		goto out;
+	}
+
 	ret = tb_port_clx_enable(up, clx);
 	if (ret)
 		return ret;
@@ -737,6 +777,7 @@ int tb_switch_clx_enable(struct tb_switch *sw, unsigned int clx)
 		return ret;
 	}
 
+out:
 	sw->clx |= clx;
 
 	tb_sw_dbg(sw, "CLx: %s enabled\n", clx_name(clx));
@@ -767,6 +808,17 @@ int tb_switch_clx_disable(struct tb_switch *sw)
 	if (sw->is_unplugged)
 		return clx;
 
+	if (tb_switch_tmu_host_managed(sw)) {
+		ret = tb_switch_clx_set_staged(sw, clx, false);
+		if (ret) {
+			/* A partial disable left the two ends out of sync. */
+			if (tb_switch_clx_set_staged(sw, clx, true))
+				tb_sw_warn(sw, "failed to restore CL states\n");
+			return ret;
+		}
+		goto out;
+	}
+
 	up = tb_upstream_port(sw);
 	down = tb_switch_downstream_port(sw);
 
@@ -778,6 +830,7 @@ int tb_switch_clx_disable(struct tb_switch *sw)
 	if (ret)
 		return ret;
 
+out:
 	sw->clx = 0;
 
 	tb_sw_dbg(sw, "CLx: %s disabled\n", clx_name(clx));

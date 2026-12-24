@@ -163,6 +163,7 @@ struct tb_switch_tmu {
  * @min_dp_main_credits: Router preferred minimum number of buffers for DP MAIN
  * @max_pcie_credits: Router preferred number of buffers for PCIe
  * @max_dma_credits: Router preferred number of buffers for DMA/P2P
+ * @clx_ready: TMU and router configuration completed for host-managed CL states
  * @clx: CLx states on the upstream link of the router
  * @drom_blob: DROM debugfs blob wrapper
  *
@@ -218,6 +219,7 @@ struct tb_switch {
 	unsigned int min_dp_main_credits;
 	unsigned int max_pcie_credits;
 	unsigned int max_dma_credits;
+	bool clx_ready;
 	unsigned int clx;
 #ifdef CONFIG_DEBUG_FS
 	struct debugfs_blob_wrapper drom_blob;
@@ -806,6 +808,10 @@ void tb_test_cm_dp_callbacks(struct tb_tunnel *tunnel);
 void tb_test_cm_stop(struct tb *tb);
 void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port);
 void tb_test_cm_dp_plug(struct tb *tb, struct tb_port *port);
+int tb_test_cm_enable_clx(struct tb_switch *sw);
+void tb_test_cm_restore(struct tb_switch *sw);
+int tb_test_cm_configure_asym(struct tb_port *in, struct tb_port *out, int bandwidth);
+int tb_test_cm_configure_sym(struct tb_port *in, struct tb_port *out);
 #endif
 
 extern const struct device_type tb_domain_type;
