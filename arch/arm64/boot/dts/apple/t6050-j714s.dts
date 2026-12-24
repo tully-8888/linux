@@ -498,6 +498,26 @@
 	power-domains = <&pmp0_gfx>;
 };
 
+/*
+ * iBoot leaves these SPI controllers on without automatic gating, and the J714sAP ADT has no
+ * device on any of them. With no user, genpd turns them off.
+ */
+&ps_spi0 {
+	status = "okay";
+};
+
+&ps_spi1 {
+	status = "okay";
+};
+
+&ps_spi3 {
+	status = "okay";
+};
+
+&ps_spi5 {
+	status = "okay";
+};
+
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714s.bin", "apple/msrk-j714s.bin"
 #include "t6050-touchid.dtsi"
