@@ -9661,7 +9661,7 @@ impl Firmware {
             || !self.m5_gating_held.load(Ordering::Acquire) { return; }
         let in_flight = self.any_work_in_flight();
         if !in_flight && self.idle_power.lock().end_now() {
-            self.release_m5_gating_hold();
+            self.end_idle_m5_gating_hold();
             return;
         }
         match m5_gating_idle_action(
@@ -9673,13 +9673,29 @@ impl Firmware {
                     shim::delayed_work_arm(self.m5_idle_work(), delay);
                 }
             }
-            M5GatingIdleAction::Release => self.release_m5_gating_hold(),
+            M5GatingIdleAction::Release => self.end_idle_m5_gating_hold(),
         }
     }
 
     /// Caller holds `sksm_tx` and rings the GPU for new work next.
     fn note_m5_kick(&self) {
-        self.idle_power.lock().note_kick(crate::fence::now_ns());
+        let vote = self.idle_power.lock().note_kick(crate::fence::now_ns());
+        if vote { self.set_clpc_active(true); }
+    }
+
+    /// Caller holds `sksm_tx`, under which the next kick votes again.
+    fn end_idle_m5_gating_hold(&self) {
+        self.release_m5_gating_hold();
+        let drop_vote = self.idle_power.lock().note_release();
+        if drop_vote { self.set_clpc_active(false); }
+    }
+
+    fn set_clpc_active(&self, active: bool) {
+        if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() { shim::clpc_set_active(raw, active); }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
     fn any_work_in_flight(&self) -> bool {
@@ -10534,6 +10550,7 @@ impl Firmware {
                 let wr64 = |off: usize, val: u64| {
                     core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
                 };
+                if advance { self.note_m5_kick(); }
                 let already_held = self.hold_m5_gating_locked(false);
                 if configure {
                     wr64(0x21080, high);
@@ -10544,7 +10561,6 @@ impl Firmware {
                     wr64(0x21068, low);
                 }
                 if advance {
-                    self.note_m5_kick();
                     self.m5_ksm_advance_locked(qid);
                     if !already_held {
                         self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
