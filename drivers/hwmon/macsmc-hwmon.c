@@ -3214,12 +3214,13 @@ static int macsmc_hwmon_cpu_owner_init(struct macsmc_hwmon *hwmon)
 /*
  * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of
  * each readable plain data key: 32-bit floats times 1000 (millidegrees Celsius for 'T' keys,
- * milliwatts for 'P', millivolts for 'V', milliamps for 'I') and integers of up to 32 bits in
+ * milliwatts for 'P', millivolts for 'V', milliamps for 'I') and integers of up to 64 bits in
  * the byte order the SMC returns them. #KEY, which is big-endian, prints the key count; a few
  * keys that some firmware returns big-endian, such as B0RM, print byte-swapped there. Which
  * keys a machine has differs even between machines with the same SoC, so this list is how
  * sensors for the device tree are found. Keys flagged as functions are never read, because
- * reading one can run an action in the SMC; nothing is written.
+ * reading one can run an action in the SMC; nothing is written. The chip's unique ID is left
+ * out, because people post this list in bug reports.
  */
 static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 {
@@ -3246,6 +3247,9 @@ static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, sm
 		seq_printf(m, " %u", smc->key_count);
 		return;
 	}
+	/* The ECID, going by its name and by RCID and RBID, the chip and board IDs. */
+	if (key == SMC_KEY(RECI))
+		return;
 
 	switch (info->type_code) {
 	case __SMC_KEY('f', 'l', 't', ' '):
@@ -3274,6 +3278,15 @@ static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, sm
 		value = v;
 		break;
 	}
+	case __SMC_KEY('s', 'i', '6', '4'): {
+		s64 v = 0;
+
+		ret = apple_smc_read_s64(smc, key, &v);
+		if (ret < 0)
+			break;
+		seq_printf(m, " %lld", v);
+		return;
+	}
 	case __SMC_KEY('u', 'i', '8', ' '): {
 		u8 v = 0;
 
@@ -3294,6 +3307,15 @@ static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, sm
 		ret = apple_smc_read_u32(smc, key, &v);
 		value = v;
 		break;
+	}
+	case __SMC_KEY('u', 'i', '6', '4'): {
+		u64 v = 0;
+
+		ret = apple_smc_read_u64(smc, key, &v);
+		if (ret < 0)
+			break;
+		seq_printf(m, " %llu", v);
+		return;
 	}
 	default:
 		return;

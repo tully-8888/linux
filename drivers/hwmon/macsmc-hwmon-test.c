@@ -781,6 +781,76 @@ static void macsmc_hwmon_test_groups_of(struct kunit *test)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
+struct keys_test_smc {
+	struct apple_smc smc;
+	u64 raw;
+	/* The size of the reply, or an error. */
+	int ret;
+	int reads;
+};
+
+static int keys_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	struct keys_test_smc *t = container_of(smc, struct keys_test_smc, smc);
+
+	t->reads++;
+	memcpy(buf, &t->raw, min(size, sizeof(t->raw)));
+	return t->ret;
+}
+
+/* The debugfs key list shows 64-bit integers whole, and never the chip's unique ID. */
+static void macsmc_hwmon_test_keys_64bit(struct kunit *test)
+{
+	const struct {
+		smc_key key;
+		u32 type;
+		u8 flags;
+		u64 raw;
+		int ret;
+		const char *text;
+	} keys[] = {
+		{ SMC_KEY(CLWK), SMC_KEY(ui64), APPLE_SMC_READABLE, 123456789012345ULL, 8,
+		  " 123456789012345" },
+		{ SMC_KEY(CLWK), SMC_KEY(ui64), APPLE_SMC_READABLE, U64_MAX, 8,
+		  " 18446744073709551615" },
+		{ SMC_KEY(BAAC), SMC_KEY(si64), APPLE_SMC_READABLE, -5LL, 8, " -5" },
+		{ SMC_KEY(BAAC), SMC_KEY(si64), APPLE_SMC_READABLE, S64_MIN, 8,
+		  " -9223372036854775808" },
+		/* A short reply and a failed read are errors, not values. */
+		{ SMC_KEY(CLWK), SMC_KEY(ui64), APPLE_SMC_READABLE, 1, 4, " read error -5" },
+		{ SMC_KEY(BAAC), SMC_KEY(si64), APPLE_SMC_READABLE, 1, -EBUSY, " read error -16" },
+		/* The rest is not read at all. */
+		{ SMC_KEY(CLBT), SMC_KEY(ui64), APPLE_SMC_READABLE | APPLE_SMC_FUNCTION, 1, 8, "" },
+		{ SMC_KEY(CLWK), SMC_KEY(ui64), APPLE_SMC_WRITABLE, 1, 8, "" },
+		{ SMC_KEY(RECI), SMC_KEY(ui64), APPLE_SMC_READABLE, 1, 8, "" },
+	};
+	struct keys_test_smc *t;
+	int i;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	kunit_activate_static_stub(test, apple_smc_read, keys_test_read);
+
+	for (i = 0; i < ARRAY_SIZE(keys); i++) {
+		const struct apple_smc_key_info info = {
+			.type_code = keys[i].type,
+			.size = sizeof(u64),
+			.flags = keys[i].flags,
+		};
+		char buf[32] = "";
+		struct seq_file m = { .buf = buf, .size = sizeof(buf) };
+
+		t->raw = keys[i].raw;
+		t->ret = keys[i].ret;
+		t->reads = 0;
+		macsmc_hwmon_seq_value(&m, &t->smc, keys[i].key, &info);
+		KUNIT_EXPECT_STREQ_MSG(test, buf, keys[i].text, "row %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, t->reads, *keys[i].text ? 1 : 0, "row %d", i);
+	}
+}
+#endif
+
 static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_failed_temp_keeps_slot),
 	KUNIT_CASE(macsmc_hwmon_test_temp_label),
@@ -796,6 +866,9 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
 	KUNIT_CASE(macsmc_hwmon_test_cell_voltage),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
+#endif
+#if IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
+	KUNIT_CASE(macsmc_hwmon_test_keys_64bit),
 #endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 	KUNIT_CASE(macsmc_hwmon_test_group_members),
