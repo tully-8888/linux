@@ -15111,18 +15111,23 @@ bool dcp_ext_idle_capable(struct apple_dcp *dcp)
 	       !dcp->hdmi_hpd;
 }
 
-static bool dcp_t6041_ext_idle_busy(struct apple_dcp *dcp)
+/* The pipe shows a mode, or the fixed output has a display or may have one. */
+static bool dcp_fixed_output_in_use(struct apple_dcp *dcp)
 {
-	if (!READ_ONCE(dcp->active) || dcp_hibernating() || READ_ONCE(dcp_t6041_down) ||
-	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->ext_dead) ||
-	    READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait) ||
-	    READ_ONCE(dcp->mode_state.valid) || READ_ONCE(dcp->split.active) ||
+	if (READ_ONCE(dcp->mode_state.valid) || READ_ONCE(dcp->split.active) ||
 	    (dcp->fixed_connector && READ_ONCE(dcp->fixed_connector->connected)))
 		return true;
 
 	/* An unreadable HPD line is not evidence of an unplug. */
-	return dcp->hdmi_hpd && (!dcp->hdmi_hpd_irq ||
-				 gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0);
+	return dcp->hdmi_hpd && (!dcp->hdmi_hpd_irq || dcp_fixed_hdmi_hpd_level(dcp) != 0);
+}
+
+static bool dcp_t6041_ext_idle_busy(struct apple_dcp *dcp)
+{
+	return !READ_ONCE(dcp->active) || dcp_hibernating() || READ_ONCE(dcp_t6041_down) ||
+	       READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->ext_dead) ||
+	       READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait) ||
+	       dcp_fixed_output_in_use(dcp);
 }
 
 static bool dcp_hdmi_ext_idle_busy(struct apple_dcp *dcp)
