@@ -31,14 +31,25 @@
  * is lent like any other and asked back when a display needs it
  * (dcp_peer_recall_v27()); a display on its own engine is never moved.
  */
+static int merged_mode_limit = -1;
+module_param(merged_mode_limit, int, 0644);
+MODULE_PARM_DESC(merged_mode_limit,
+		 "FW27: offer a mode that needs two display processors only while one is left for every external display: -1 from the device tree (default), 0 never, 1 always. A change applies at the next plug or unplug");
+
 /*
  * The platform limit on merged modes (dcp_fabric_merged_fits()) holds for the
  * external display processors whose node says so (apple,merged-mode-limit).
+ * The merged_mode_limit parameter overrides the node.
  */
 static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit");
+	int limit = READ_ONCE(merged_mode_limit);
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+		return false;
+	if (limit >= 0)
+		return limit && dcp->hw.external_processor;
+	return of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit");
 }
 
 /*
