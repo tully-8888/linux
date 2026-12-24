@@ -276,9 +276,11 @@ static const struct apple_cio_hw apple_cio_t8142_hw = {
  * CIO reset (the reconfig request) has run. Its CPU is released with a plain
  * store of RUN; as on T8132 it takes LSTX over only once its RTKit is up, and
  * the AP holds the pin while the router is off. Its four DP IN adapters take
- * the M5 policy, see apple_dpin_m5. A Gen4 link times out CL training once CL
- * states are enabled, then drops, so its links stay in CL0. In CL0 a Gen4 link
- * goes to an asymmetric width when its DP tunnels need one.
+ * the M5 policy, see apple_dpin_m5. A Gen4 link timed out CL training and
+ * dropped with CL states enabled ahead of its TMU mode, so tb_enable_clx()
+ * gives them after it, in macOS's order. A port that still loses a link with
+ * them on keeps the next ones in CL0, see apple_cio_has_peer(). In CL0 a Gen4
+ * link goes to an asymmetric width when its DP tunnels need one.
  * Gen4 itself is not a property of this description: see
  * apple_nhi_probe_host_gen4().
  */
@@ -290,7 +292,6 @@ const struct apple_cio_hw apple_cio_t6050_hw = {
 	.lstx_after_boot = true,
 	.lstx_hold_from_probe = true,
 	.strict_fw_ready = true,
-	.no_host_clx = true,
 	.host_tmu = true,
 	.dp = &apple_dpin_m5,
 };
@@ -2860,7 +2861,7 @@ static int apple_nhi_probe(struct platform_device *pdev)
 			   QUIRK_TMU_HIFI_BI | QUIRK_NO_RETIMER_SCAN;
 	if (anhi->nhi.host_dp_policy)
 		anhi->nhi.quirks |= QUIRK_HOST_DP_NFC_CREDITS;
-	if (acio->hw->no_host_clx)
+	if (acio->hw->no_host_clx || acio->no_clx)
 		anhi->nhi.quirks |= QUIRK_NO_HOST_CLX;
 	if (acio->hw->no_asym)
 		anhi->nhi.quirks |= QUIRK_NO_ASYM;
@@ -4196,6 +4197,12 @@ static bool apple_cio_has_peer(struct apple_cio *acio, u64 *activity)
 			if ((port->xdomain && !port->xdomain->is_unplugged) ||
 			    (port->remote && !port->remote->sw->is_unplugged))
 				peer = true;
+		}
+		/* Its link went with CL states on (tb_sw_set_unplugged()), the cable still in. */
+		if (!peer && !acio->hw->no_host_clx && !acio->no_clx &&
+		    (anhi->tb->root_switch->quirks & QUIRK_NO_CLX)) {
+			acio->no_clx = true;
+			dev_info(acio->dev, "link lost with its CL states on, the next ones stay in CL0\n");
 		}
 	}
 unlock:

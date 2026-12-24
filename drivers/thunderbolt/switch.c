@@ -3624,6 +3624,9 @@ void tb_sw_set_unplugged(struct tb_switch *sw)
 		return;
 	}
 	sw->is_unplugged = true;
+	/* Its host's driver tells an unplug from a drop, see apple_cio_has_peer(). */
+	if (sw->clx && tb_switch_tmu_host_managed(sw))
+		sw->tb->root_switch->quirks |= QUIRK_NO_CLX;
 	tb_switch_for_each_port(sw, port) {
 		if (tb_port_has_remote(port))
 			tb_sw_set_unplugged(port->remote->sw);
@@ -3930,8 +3933,8 @@ static void tb_cio_test_roles_done(struct tb_switch *sw, int ret, void *caller)
  * - The PM roles of each link to a device router: the device router's lane adapter PM
  *   secondary, the host's lane adapter PM primary. tb_switch_cio_pm_roles() gives them where
  *   macOS does, at the device router's enumeration, after each wake and at the start of the
- *   sleep entry; they are written once more here. The CL states are off by then: each of
- *   those points ends with them off (tb_switch_clx_macos_cycle()).
+ *   sleep entry; they are written once more here. The CL states are off by then: the sleep
+ *   entry disables them (tb_cio_sleep_prepare()).
  *
  * - The HPD clear of each DP IN adapter given back: macOS clears HPD when it tears a display
  *   tunnel down, and writes the bit back one 12 ms period later, so it is clear again before
@@ -3997,13 +4000,14 @@ static bool tb_cio_clx_cycle_failed;
  *
  * The host router's firmware has never logged a change of its CL configuration under Linux;
  * under macOS it logs one at each of the host's CL-state writes, which come right after the
- * roles at each enumeration and start each sleep entry. At each of these points the link
- * now also gets macOS's CL-state writes, on and then off again, in macOS's order and with
- * no wait (tb_switch_clx_macos_cycle()), so it is never left with its CL states on: macOS
- * keeps them on from each enumeration to its sleep entry, and this router's Gen4 links
- * dropped when Linux left them on (apple.c). A cycle that fails, or ends with either lane
- * adapter down, leaves the CL states off, warns at an enumeration or a wake and refuses the
- * sleep at its prepare; no link is cycled again while the driver stays loaded.
+ * roles at each enumeration and start each sleep entry. A link with its CL states on
+ * (tb_enable_clx()) took the roles and those writes with them, and like macOS's keeps them
+ * from each enumeration to the sleep entry: it is left alone here. A host whose firmware
+ * runs the TMU leaves other links in CL0, including after a link loss. On other hosts
+ * the cycle turns CL states on and then off again, in macOS's order and with no wait
+ * (tb_switch_clx_macos_cycle()). A cycle that fails, or ends with either lane adapter down,
+ * leaves the CL states off, warns at an enumeration or a wake and refuses the sleep at its
+ * prepare; no link is cycled again while the driver stays loaded.
  *
  * Return: %0 on success or for any other link, negative errno otherwise.
  */
@@ -4012,7 +4016,7 @@ int tb_switch_cio_pm_roles(struct tb_switch *sw)
 	struct tb_switch *parent = tb_switch_parent(sw);
 	int ret;
 
-	if (!parent || tb_route(parent) || !(parent->quirks & QUIRK_NO_CLX) ||
+	if (!parent || tb_route(parent) || sw->clx ||
 	    !(sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) || !tb_switch_is_usb4(parent) ||
 	    !tb_switch_is_usb4(sw))
 		return 0;
@@ -4022,6 +4026,9 @@ int tb_switch_cio_pm_roles(struct tb_switch *sw)
 	tb_cio_test_roles_done(sw, ret, __builtin_return_address(0));	/* TEST (sv6u3) */
 	if (ret)
 		return ret;
+	/* Never bypass tb_enable_clx()'s link and recovery checks, even briefly. */
+	if (tb_switch_tmu_host_managed(sw))
+		return 0;
 	if (tb_cio_clx_cycle_failed) {
 		/* TEST (sv6u4) */
 		tb_sw_info(sw, "TEST sv6u4: its link's CL states not cycled: an earlier cycle failed\n");

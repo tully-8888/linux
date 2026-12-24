@@ -4958,6 +4958,428 @@ static void tb_test_dp_shared_rate_no_hbr3(struct kunit *test)
 }
 
 /*
+ * The link between two USB4 v2 routers, a host's and a dock's: the config space
+ * of both routers and of both lane adapters at each end, and every change of
+ * the link's PM roles and CL states in the order it was written.
+ */
+#define TB_TEST_CLX_PHY		0x10
+#define TB_TEST_CLX_USB4	0x20
+#define TB_TEST_CLX_TMU		0x40
+#define TB_TEST_CLX_ALL		(TB_CL0S | TB_CL1 | TB_CL2)
+#define TB_TEST_CLX_SUPPORT	(LANE_ADP_CS_0_CL0S_SUPPORT | LANE_ADP_CS_0_CL1_SUPPORT | \
+				 LANE_ADP_CS_0_CL2_SUPPORT)
+#define TB_TEST_CLX_CL12	(LANE_ADP_CS_1_CL1_ENABLE | LANE_ADP_CS_1_CL2_ENABLE)
+#define TB_TEST_CLX_ENABLE	(LANE_ADP_CS_1_CL0S_ENABLE | TB_TEST_CLX_CL12)
+
+enum tb_test_clx_end { TB_TEST_CLX_HOST, TB_TEST_CLX_DOCK };
+
+struct tb_test_clx_write {
+	enum tb_test_clx_end end;
+	u32 set, cleared;
+};
+
+struct tb_test_clx {
+	struct tb_test_cm *cm;
+	u32 router[2][0x40];
+	u32 lane[2][2][0x50];
+	struct tb_test_clx_write log[16];
+	int nlog;
+	/* CL-state writes left until one fails, negative for none */
+	int fail;
+	/* A CL state was enabled ahead of the TMU mode or of configuration valid */
+	bool early;
+	bool fail_cv;
+	/* The link changed its width with a CL state enabled */
+	bool resized;
+};
+
+static u32 *tb_test_clx_regs(struct tb_test_clx *clx, u64 route, u32 port,
+			     enum tb_cfg_space space, u32 offset, u32 length)
+{
+	enum tb_test_clx_end end = route ? TB_TEST_CLX_DOCK : TB_TEST_CLX_HOST;
+
+	if (space == TB_CFG_SWITCH && offset + length <= ARRAY_SIZE(clx->router[0]))
+		return &clx->router[end][offset];
+	if (space == TB_CFG_PORT && (port == 1 || port == 2) &&
+	    offset + length <= ARRAY_SIZE(clx->lane[0][0]))
+		return &clx->lane[end][port - 1][offset];
+	return NULL;
+}
+
+/* CL states enabled on either end */
+static u32 tb_test_clx_enabled(const struct tb_test_clx *clx)
+{
+	return (clx->lane[TB_TEST_CLX_HOST][0][TB_TEST_CLX_PHY + LANE_ADP_CS_1] |
+		clx->lane[TB_TEST_CLX_DOCK][0][TB_TEST_CLX_PHY + LANE_ADP_CS_1]) &
+		TB_TEST_CLX_ENABLE;
+}
+
+/* The dock's configuration is valid and time sync runs in enhanced mode on both ends. */
+static bool tb_test_clx_tmu_runs(const struct tb_test_clx *clx)
+{
+	int end;
+
+	for (end = 0; end < ARRAY_SIZE(clx->lane); end++) {
+		const u32 *tmu = &clx->lane[end][0][TB_TEST_CLX_TMU];
+
+		if (!(tmu[TMU_ADP_CS_8] & TMU_ADP_CS_8_EUDM) ||
+		    (tmu[TMU_ADP_CS_6] & TMU_ADP_CS_6_DTS))
+			return false;
+	}
+	return clx->router[TB_TEST_CLX_DOCK][ROUTER_CS_5] & ROUTER_CS_5_CV;
+}
+
+/* Give both ends the width they were told to take. */
+static void tb_test_clx_resize(struct tb_test_clx *clx)
+{
+	int end;
+
+	if (tb_test_clx_enabled(clx))
+		clx->resized = true;
+	for (end = 0; end < ARRAY_SIZE(clx->lane); end++) {
+		u32 *phy = &clx->lane[end][0][TB_TEST_CLX_PHY + LANE_ADP_CS_1];
+		enum tb_link_width width = TB_LINK_WIDTH_DUAL;
+
+		switch (FIELD_GET(LANE_ADP_CS_1_TARGET_WIDTH_ASYM_MASK, *phy)) {
+		case LANE_ADP_CS_1_TARGET_WIDTH_ASYM_TX:
+			width = TB_LINK_WIDTH_ASYM_TX;
+			break;
+		case LANE_ADP_CS_1_TARGET_WIDTH_ASYM_RX:
+			width = TB_LINK_WIDTH_ASYM_RX;
+			break;
+		}
+		*phy &= ~LANE_ADP_CS_1_CURRENT_WIDTH_MASK;
+		*phy |= FIELD_PREP(LANE_ADP_CS_1_CURRENT_WIDTH_MASK, width);
+	}
+}
+
+static int tb_test_clx_cfg_read(struct tb_ctl *ctl, void *buffer, u64 route, u32 port,
+				enum tb_cfg_space space, u32 offset, u32 length)
+{
+	u32 *regs = tb_test_clx_regs(kunit_get_current_test()->priv, route, port, space,
+				     offset, length);
+
+	if (!regs)
+		return -EIO;
+	memcpy(buffer, regs, length * sizeof(u32));
+	return 0;
+}
+
+static int tb_test_clx_cfg_write(struct tb_ctl *ctl, const void *buffer, u64 route, u32 port,
+				 enum tb_cfg_space space, u32 offset, u32 length)
+{
+	struct tb_test_clx *clx = kunit_get_current_test()->priv;
+	u32 *regs = tb_test_clx_regs(clx, route, port, space, offset, length);
+
+	if (!regs)
+		return -EIO;
+
+	if (space == TB_CFG_SWITCH && offset == ROUTER_CS_5 && clx->fail_cv)
+		return -EIO;
+
+	if (space == TB_CFG_PORT && port == 1 && offset == TB_TEST_CLX_PHY + LANE_ADP_CS_1) {
+		u32 val = *(const u32 *)buffer;
+		u32 change = (val ^ *regs) & (TB_TEST_CLX_ENABLE | LANE_ADP_CS_1_PMS);
+
+		if ((change & TB_TEST_CLX_ENABLE) && clx->fail >= 0 && !clx->fail--)
+			return -EIO;
+		if (change) {
+			if (clx->nlog == ARRAY_SIZE(clx->log))
+				return -EIO;
+			clx->log[clx->nlog++] = (struct tb_test_clx_write) {
+				.end = route ? TB_TEST_CLX_DOCK : TB_TEST_CLX_HOST,
+				.set = change & val,
+				.cleared = change & ~val,
+			};
+		}
+		if ((change & val & TB_TEST_CLX_ENABLE) && !tb_test_clx_tmu_runs(clx))
+			clx->early = true;
+	}
+	memcpy(regs, buffer, length * sizeof(u32));
+
+	if (space == TB_CFG_PORT && offset == TB_TEST_CLX_USB4 + PORT_CS_19 &&
+	    (*regs & PORT_CS_19_START_ASYM)) {
+		*regs &= ~PORT_CS_19_START_ASYM;
+		tb_test_clx_resize(clx);
+	}
+	return 0;
+}
+
+static struct tb_test_clx *tb_test_clx_alloc(struct kunit *test, unsigned long quirks)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_switch *routers[] = { cm->host, cm->dev };
+	struct tb_test_clx *clx;
+	int end, i;
+
+	clx = kunit_kzalloc(test, sizeof(*clx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clx);
+	clx->cm = cm;
+	clx->fail = -1;
+
+	for (end = 0; end < ARRAY_SIZE(routers); end++) {
+		struct tb_switch *sw = routers[end];
+
+		/* Not Tiger Lake and Titan Ridge, which have their own CL state rules */
+		sw->config.vendor_id = 0;
+		sw->config.enabled = 1;
+		sw->config.thunderbolt_version = FIELD_PREP(USB4_VERSION_MAJOR_MASK, 2);
+		sw->dev.type = &tb_switch_type;
+		for (i = 1; i <= 2; i++) {
+			u32 *regs = clx->lane[end][i - 1];
+
+			sw->ports[i].cap_phy = TB_TEST_CLX_PHY;
+			sw->ports[i].cap_usb4 = TB_TEST_CLX_USB4;
+			sw->ports[i].cap_tmu = TB_TEST_CLX_TMU;
+			regs[TB_TEST_CLX_PHY + LANE_ADP_CS_0] = TB_TEST_CLX_SUPPORT |
+				FIELD_PREP(LANE_ADP_CS_0_SUPPORTED_WIDTH_MASK,
+					   TB_LINK_WIDTH_DUAL | TB_LINK_WIDTH_ASYM_TX |
+					   TB_LINK_WIDTH_ASYM_RX);
+			regs[TB_TEST_CLX_PHY + LANE_ADP_CS_1] =
+				FIELD_PREP(LANE_ADP_CS_1_CURRENT_SPEED_MASK,
+					   LANE_ADP_CS_1_CURRENT_SPEED_GEN4) |
+				FIELD_PREP(LANE_ADP_CS_1_CURRENT_WIDTH_MASK, TB_LINK_WIDTH_DUAL) |
+				FIELD_PREP(LANE_ADP_CS_1_ADAPTER_STATE_MASK, TB_PORT_UP);
+			regs[TB_TEST_CLX_USB4 + PORT_CS_18] = PORT_CS_18_CPS | PORT_CS_18_CSA |
+				PORT_CS_18_BE;
+		}
+	}
+	/* The PM roles the wrong way round, so that giving them shows */
+	clx->lane[TB_TEST_CLX_HOST][0][TB_TEST_CLX_PHY + LANE_ADP_CS_1] |= LANE_ADP_CS_1_PMS;
+	clx->router[TB_TEST_CLX_DOCK][ROUTER_CS_6] = ROUTER_CS_6_CR | ROUTER_CS_6_SLPR;
+
+	cm->host->dev.parent = &cm->tb->dev;
+	cm->dev->dev.parent = &cm->host->dev;
+	cm->dev->tmu.cap = 0x10;
+	cm->dev->link_width = TB_LINK_WIDTH_DUAL;
+	cm->tb->root_switch = cm->host;
+	cm->nhi.quirks = quirks;
+
+	test->priv = clx;
+	kunit_activate_static_stub(test, tb_cfg_read, tb_test_clx_cfg_read);
+	kunit_activate_static_stub(test, tb_cfg_write, tb_test_clx_cfg_write);
+	return clx;
+}
+
+/* The changes since the last call are the @n in @want, in that order. */
+static void tb_test_clx_expect(struct kunit *test, struct tb_test_clx *clx,
+			       const struct tb_test_clx_write *want, int n)
+{
+	int i;
+
+	KUNIT_EXPECT_EQ(test, clx->nlog, n);
+	for (i = 0; i < min(clx->nlog, n); i++) {
+		KUNIT_EXPECT_EQ_MSG(test, clx->log[i].end, want[i].end, "change %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, clx->log[i].set, want[i].set, "change %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, clx->log[i].cleared, want[i].cleared, "change %d", i);
+	}
+	clx->nlog = 0;
+}
+
+/*
+ * A host router whose firmware runs its TMU (QUIRK_HOST_TMU) takes CL states in
+ * the order macOS writes them: after the TMU mode and configuration valid, the
+ * PM roles first, then CL0s and then CL1 with CL2, on the host's end before the
+ * dock's. They go the opposite way.
+ */
+static void tb_test_clx_host_tmu(struct kunit *test)
+{
+	static const struct tb_test_clx_write on[] = {
+		{ TB_TEST_CLX_DOCK, .set = LANE_ADP_CS_1_PMS },
+		{ TB_TEST_CLX_HOST, .cleared = LANE_ADP_CS_1_PMS },
+		{ TB_TEST_CLX_HOST, .set = LANE_ADP_CS_1_CL0S_ENABLE },
+		{ TB_TEST_CLX_DOCK, .set = LANE_ADP_CS_1_CL0S_ENABLE },
+		{ TB_TEST_CLX_HOST, .set = TB_TEST_CLX_CL12 },
+		{ TB_TEST_CLX_DOCK, .set = TB_TEST_CLX_CL12 },
+	};
+	static const struct tb_test_clx_write off[] = {
+		{ TB_TEST_CLX_HOST, .cleared = TB_TEST_CLX_CL12 },
+		{ TB_TEST_CLX_DOCK, .cleared = TB_TEST_CLX_CL12 },
+		{ TB_TEST_CLX_HOST, .cleared = LANE_ADP_CS_1_CL0S_ENABLE },
+		{ TB_TEST_CLX_DOCK, .cleared = LANE_ADP_CS_1_CL0S_ENABLE },
+	};
+	struct tb_test_clx *clx = tb_test_clx_alloc(test, QUIRK_HOST_TMU | QUIRK_TMU_HIFI_BI);
+	struct tb_switch *dock = clx->cm->dev;
+
+	tb_test_cm_restore(dock);
+	KUNIT_EXPECT_EQ(test, dock->tmu.mode, TB_SWITCH_TMU_MODE_MEDRES_ENHANCED_UNI);
+	KUNIT_EXPECT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+	KUNIT_EXPECT_FALSE(test, clx->early);
+	tb_test_clx_expect(test, clx, on, ARRAY_SIZE(on));
+
+	KUNIT_EXPECT_EQ(test, tb_switch_clx_disable(dock), TB_TEST_CLX_ALL);
+	KUNIT_EXPECT_EQ(test, dock->clx, 0);
+	tb_test_clx_expect(test, clx, off, ARRAY_SIZE(off));
+
+	put_device(&clx->cm->tb->dev);
+}
+
+/* Any other host: ahead of the TMU mode, on the dock's end first, all in one write. */
+static void tb_test_clx_other_host(struct kunit *test)
+{
+	static const struct tb_test_clx_write on[] = {
+		{ TB_TEST_CLX_DOCK, .set = LANE_ADP_CS_1_PMS },
+		{ TB_TEST_CLX_HOST, .cleared = LANE_ADP_CS_1_PMS },
+		{ TB_TEST_CLX_DOCK, .set = TB_TEST_CLX_ENABLE },
+		{ TB_TEST_CLX_HOST, .set = TB_TEST_CLX_ENABLE },
+	};
+	static const struct tb_test_clx_write off[] = {
+		{ TB_TEST_CLX_DOCK, .cleared = TB_TEST_CLX_ENABLE },
+		{ TB_TEST_CLX_HOST, .cleared = TB_TEST_CLX_ENABLE },
+	};
+	struct tb_test_clx *clx = tb_test_clx_alloc(test, 0);
+	struct tb_switch *dock = clx->cm->dev;
+
+	tb_test_cm_restore(dock);
+	KUNIT_EXPECT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+	KUNIT_EXPECT_TRUE(test, clx->early);
+	tb_test_clx_expect(test, clx, on, ARRAY_SIZE(on));
+
+	/* Losing the link says nothing about its CL states here */
+	tb_sw_set_unplugged(dock);
+	KUNIT_EXPECT_FALSE(test, clx->cm->host->quirks & QUIRK_NO_CLX);
+	dock->is_unplugged = false;
+
+	KUNIT_EXPECT_EQ(test, tb_switch_clx_disable(dock), TB_TEST_CLX_ALL);
+	tb_test_clx_expect(test, clx, off, ARRAY_SIZE(off));
+
+	put_device(&clx->cm->tb->dev);
+}
+
+/*
+ * With QUIRK_HOST_TMU a link stays in CL0 until it has the enhanced TMU mode,
+ * while it is asymmetric, when a lane adapter lacks one of the CL states, and
+ * to a USB4 v1 dock.
+ */
+static void tb_test_clx_host_tmu_held_off(struct kunit *test)
+{
+	struct tb_test_clx *clx = tb_test_clx_alloc(test, QUIRK_HOST_TMU | QUIRK_TMU_HIFI_BI);
+	struct tb_switch *dock = clx->cm->dev;
+	u32 *support = &clx->lane[TB_TEST_CLX_HOST][0][TB_TEST_CLX_PHY + LANE_ADP_CS_0];
+
+	KUNIT_EXPECT_EQ(test, tb_test_cm_enable_clx(dock), 0);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+
+	/* A failed configuration must also block later attempts until the next restore. */
+	clx->fail_cv = true;
+	tb_test_cm_restore(dock);
+	KUNIT_EXPECT_FALSE(test, clx->early);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_enable_clx(dock), 0);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+	clx->fail_cv = false;
+
+	dock->link_width = TB_LINK_WIDTH_ASYM_RX;
+	tb_test_cm_restore(dock);
+	KUNIT_EXPECT_EQ(test, dock->tmu.mode, TB_SWITCH_TMU_MODE_MEDRES_ENHANCED_UNI);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+
+	dock->link_width = TB_LINK_WIDTH_DUAL;
+	*support &= ~LANE_ADP_CS_0_CL2_SUPPORT;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_enable_clx(dock), 0);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+	KUNIT_EXPECT_EQ(test, dock->clx, 0);
+
+	*support |= LANE_ADP_CS_0_CL2_SUPPORT;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_enable_clx(dock), 0);
+	KUNIT_EXPECT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+	KUNIT_EXPECT_EQ(test, tb_switch_clx_disable(dock), TB_TEST_CLX_ALL);
+
+	KUNIT_ASSERT_EQ(test, tb_switch_tmu_disable(dock), 0);
+	dock->config.thunderbolt_version = FIELD_PREP(USB4_VERSION_MAJOR_MASK, 1);
+	tb_test_cm_restore(dock);
+	KUNIT_EXPECT_EQ(test, dock->tmu.mode, TB_SWITCH_TMU_MODE_HIFI_BI);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+	KUNIT_EXPECT_EQ(test, dock->clx, 0);
+
+	put_device(&clx->cm->tb->dev);
+}
+
+/* With QUIRK_HOST_TMU a write that fails on the way leaves no CL state on either end. */
+static void tb_test_clx_host_tmu_failure(struct kunit *test)
+{
+	struct tb_test_clx *clx = tb_test_clx_alloc(test, QUIRK_HOST_TMU | QUIRK_TMU_HIFI_BI);
+	struct tb_switch *dock = clx->cm->dev;
+	int i;
+
+	tb_test_cm_restore(dock);
+	KUNIT_ASSERT_EQ(test, tb_switch_clx_disable(dock), TB_TEST_CLX_ALL);
+
+	for (i = 0; i < 4; i++) {
+		clx->nlog = 0;
+		clx->fail = i;
+		KUNIT_EXPECT_EQ_MSG(test, tb_test_cm_enable_clx(dock), -EIO, "write %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, tb_test_clx_enabled(clx), 0, "write %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, dock->clx, 0, "write %d", i);
+	}
+
+	put_device(&clx->cm->tb->dev);
+}
+
+/*
+ * With QUIRK_HOST_TMU a link that goes away with its CL states on is the last
+ * one of that host router to get them; one that goes away in CL0 is not.
+ */
+static void tb_test_clx_host_tmu_lost(struct kunit *test)
+{
+	struct tb_test_clx *clx = tb_test_clx_alloc(test, QUIRK_HOST_TMU | QUIRK_TMU_HIFI_BI);
+	struct tb_switch *host = clx->cm->host, *dock = clx->cm->dev;
+
+	tb_sw_set_unplugged(dock);
+	KUNIT_EXPECT_FALSE(test, host->quirks & QUIRK_NO_CLX);
+	dock->is_unplugged = false;
+
+	tb_test_cm_restore(dock);
+	KUNIT_ASSERT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+	tb_sw_set_unplugged(dock);
+	KUNIT_EXPECT_TRUE(test, host->quirks & QUIRK_NO_CLX);
+
+	/* The link comes back, out of its reset */
+	dock->is_unplugged = false;
+	dock->clx = 0;
+	clx->lane[TB_TEST_CLX_HOST][0][TB_TEST_CLX_PHY + LANE_ADP_CS_1] &= ~TB_TEST_CLX_ENABLE;
+	clx->lane[TB_TEST_CLX_DOCK][0][TB_TEST_CLX_PHY + LANE_ADP_CS_1] &= ~TB_TEST_CLX_ENABLE;
+	tb_test_cm_restore(dock);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+	KUNIT_EXPECT_EQ(test, dock->clx, 0);
+
+	put_device(&clx->cm->tb->dev);
+}
+
+/*
+ * With QUIRK_HOST_TMU a link leaves its CL states before a display makes it
+ * asymmetric, does without them until it is symmetric again, and gets them back.
+ */
+static void tb_test_clx_host_tmu_asym(struct kunit *test)
+{
+	struct tb_test_clx *clx = tb_test_clx_alloc(test, QUIRK_HOST_TMU | QUIRK_TMU_HIFI_BI);
+	struct tb_switch *host = clx->cm->host, *dock = clx->cm->dev;
+
+	tb_test_cm_restore(dock);
+	KUNIT_ASSERT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+
+	/* Failure on the dock after disabling CL1/CL2 on the host must stop the resize. */
+	clx->fail = 1;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_configure_asym(&host->ports[5], &dock->ports[13],
+							60000), -EIO);
+	KUNIT_EXPECT_EQ(test, dock->link_width, TB_LINK_WIDTH_DUAL);
+	KUNIT_EXPECT_EQ(test, clx->lane[TB_TEST_CLX_HOST][0][TB_TEST_CLX_PHY + LANE_ADP_CS_1] &
+			TB_TEST_CLX_ENABLE, TB_TEST_CLX_ENABLE);
+	clx->nlog = 0;
+
+	KUNIT_EXPECT_EQ(test, tb_test_cm_configure_asym(&host->ports[5], &dock->ports[13],
+							60000), 0);
+	KUNIT_EXPECT_EQ(test, dock->link_width, TB_LINK_WIDTH_ASYM_RX);
+	KUNIT_EXPECT_EQ(test, tb_test_clx_enabled(clx), 0);
+
+	KUNIT_EXPECT_EQ(test, tb_test_cm_configure_sym(&host->ports[5], &dock->ports[13]), 0);
+	KUNIT_EXPECT_EQ(test, dock->link_width, TB_LINK_WIDTH_DUAL);
+	KUNIT_EXPECT_EQ(test, dock->clx, TB_TEST_CLX_ALL);
+	KUNIT_EXPECT_FALSE(test, clx->resized);
+
+	put_device(&clx->cm->tb->dev);
+}
+
+/*
  * A domain as tb_domain_suspend_noirq() sees it on a host that keeps its
  * router awake through suspend-to-idle (QUIRK_NO_SYSTEM_SLEEP): a host
  * router and a connection manager that counts its calls. There is no
@@ -6133,6 +6555,12 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_frozen),
 	KUNIT_CASE(tb_test_dp_shared_rate_narrow_hbr3),
 	KUNIT_CASE(tb_test_dp_shared_rate_no_hbr3),
+	KUNIT_CASE(tb_test_clx_host_tmu),
+	KUNIT_CASE(tb_test_clx_other_host),
+	KUNIT_CASE(tb_test_clx_host_tmu_held_off),
+	KUNIT_CASE(tb_test_clx_host_tmu_failure),
+	KUNIT_CASE(tb_test_clx_host_tmu_lost),
+	KUNIT_CASE(tb_test_clx_host_tmu_asym),
 	KUNIT_CASE(tb_test_dp_shared_rate_flap),
 	KUNIT_CASE(tb_test_dp_shared_rate_sleep),
 	KUNIT_CASE(tb_test_dp_shared_rate_retry),

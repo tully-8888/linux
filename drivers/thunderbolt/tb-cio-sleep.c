@@ -128,14 +128,19 @@ int tb_cio_sleep_prepare(struct tb *tb)
 		ret = tb_switch_cio_pm_roles(port->remote->sw);
 		if (ret)
 			goto out;
+		/* It returns the CL states it disabled. */
+		ret = tb_switch_clx_disable(port->remote->sw);
+		if (ret < 0)
+			goto out;
 	}
+	ret = 0;
 	/*
 	 * Past the last refusal here. A tunnel's prepare can still fail below: the peers stay
 	 * released then too, as after an unplug.
 	 */
+	tcm->cio_prepared = true;
 	tb_cio_release_xdomains(tb, tb->root_switch);
 	tcm->hotplug_active = false;
-	tcm->cio_prepared = true;
 	WRITE_ONCE(tcm->cio_wake_aborted, false);
 	/*
 	 * Displays do not survive the host router's power cycle: release them
@@ -498,6 +503,7 @@ void tb_cio_sleep_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 	struct tb_tunnel *tunnel;
+	struct tb_port *port;
 
 	guard(mutex)(&tb->lock);
 	if (!tcm->cio_prepared)
@@ -513,6 +519,12 @@ void tb_cio_sleep_complete(struct tb *tb)
 		tcm->cio_bw_pending = 0;
 		tcm->resume_cleanup_pending = true;
 		return;
+	}
+	/* Back on where nothing slept; a wake has done it (tb_restore_children()). */
+	tb_switch_for_each_port(tb->root_switch, port) {
+		if (tb_port_has_remote(port) && !port->remote->sw->is_unplugged &&
+		    tb_enable_clx(port->remote->sw))
+			tb_sw_warn(port->remote->sw, "failed to re-enable CL states\n");
 	}
 	tcm->hotplug_active = true;
 	if (tcm->cio_dp_released) {

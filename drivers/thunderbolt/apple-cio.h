@@ -194,6 +194,7 @@ struct apple_cio {
 	unsigned int link_lost_gen; /* start_gen when the peer went away */
 	unsigned int link_lost_cycles; /* protected by lock */
 	struct ratelimit_state link_lost_limit; /* survives domain rebuilds */
+	bool no_clx; /* A link dropped in CL states. Protected by lock. */
 	u64 link_lost_cycle_activity; /* remote activity of this domain at the last cycle */
 	bool link_lost_restart; /* protected by lock: cycle requested */
 	bool link_lost_recheck; /* protected by lock: re-check after a restart */
