@@ -812,6 +812,9 @@ pub(crate) const LIGHT_BURST_NS: u64 = 4_000_000;
 /// the cores for every frame adds to the share, so a light stream must not reach the second alone.
 pub(crate) const LIGHT_PERMILLE: u32 = 160;
 pub(crate) const HEAVY_PERMILLE: u32 = 240;
+/// A submission this long after the last one reports a light share again, safely before the 50 ms
+/// after which the shim clears the reported one.
+pub(crate) const SHARE_REPEAT_GAP_NS: u64 = 40_000_000;
 
 /// What the GPU gives up when it runs out of work.
 ///
@@ -829,6 +832,7 @@ pub(crate) struct IdlePower {
     compute_waited_at: Option<u64>,
     end_now: bool,
     vote_dropped: bool,
+    published_at: u64,
 }
 
 impl IdlePower {
@@ -843,6 +847,7 @@ impl IdlePower {
             compute_waited_at: None,
             end_now: false,
             vote_dropped: false,
+            published_at: 0,
         }
     }
 
@@ -851,6 +856,19 @@ impl IdlePower {
         let limit = if self.light { HEAVY_PERMILLE } else { LIGHT_PERMILLE };
         self.light = permille.is_some_and(|share| share < limit);
         self.share = permille;
+    }
+
+    /// Record a submission at `now`, and return the busy share it has to report again.
+    ///
+    /// A stream keeps its share across 100 ms of idle time, but the shim clears the reported one
+    /// 50 ms after a submission, and work without a share gets the highest memory level. Light
+    /// frames 50 to 100 ms apart would so hold that level all the time.
+    pub(crate) fn note_publish(&mut self, now: u64) -> Option<ClpcBusyAction> {
+        let last = core::mem::replace(&mut self.published_at, now);
+        if !self.light || now.saturating_sub(last) < SHARE_REPEAT_GAP_NS {
+            return None;
+        }
+        self.share.map(ClpcBusyAction::Set)
     }
 
     /// Record a kick at `now`. The first one after a drain starts a burst. Returns whether the

@@ -10768,6 +10768,7 @@ impl Firmware {
         let (action, next) = {
             let mut p = self.classic_power.lock();
             let action = p.clpc_busy.on_publish(now);
+            let action = action.or(self.idle_power.lock().note_publish(now));
             let next = p.clpc_busy.next_check(now);
             (action, next)
         };

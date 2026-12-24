@@ -18328,6 +18328,44 @@ mod tests {
     }
 
     #[test]
+    fn test_light_clpc_share_repeat() {
+        use power::{ClpcBusyAction::Set, ClpcBusyShare, IdlePower};
+        const MS: u64 = 1_000_000;
+        /* The reports a stream of one `busy` ms job every `period` ms sends with its jobs. */
+        fn reports(period: u64, busy: u64) -> [Option<power::ClpcBusyAction>; 8] {
+            let (mut s, mut p) = (ClpcBusyShare::new(), IdlePower::new());
+            let mut out = [None; 8];
+            for i in 0..16 {
+                let t = (1_000 + i * period) * MS;
+                let action = s.on_publish(t).or(p.note_publish(t));
+                if let Some(Set(share)) = action { p.note_share(Some(share)); }
+                p.note_kick(t);
+                if i >= 8 { out[(i - 8) as usize] = action; }
+                if let Some(Set(share)) = s.on_drain(t + busy * MS) { p.note_share(Some(share)); }
+                p.note_drain(t + busy * MS, 0);
+            }
+            out
+        }
+
+        /* Every frame of a light 12.5 Hz stream reports a share, although the shim forgot it. */
+        for report in reports(80, 2) {
+            checks!(matches!(report, Some(Set(share)) if share < power::LIGHT_PERMILLE));
+        }
+        /* A busier one still starts most jobs at the highest level. */
+        let busy = reports(80, 30);
+        checks!(busy.iter().filter(|report| report.is_none()).count() >= 5);
+
+        /* Only the first submission after a gap repeats it, and none once it is forgotten. */
+        let mut p = IdlePower::new();
+        eqs!(p.note_publish(1_000 * MS) => None);
+        p.note_share(Some(100));
+        eqs!(p.note_publish(1_033 * MS) => None, p.note_publish(1_083 * MS) => Some(Set(100)));
+        eqs!(p.note_publish(1_084 * MS) => None);
+        p.note_share(None);
+        eqs!(p.note_publish(1_150 * MS) => None);
+    }
+
+    #[test]
     fn test_idle_fl_slot_state_machine() {
         use fw::{IdleFlClaim, IdleFlEntry, IdleFlSlot, IdleFlTable};
         let (j813, j704) = (
