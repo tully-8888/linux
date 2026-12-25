@@ -50,6 +50,11 @@ alternative_else_nop_endif
 .Lno_mops:
 #endif
 
+#ifdef LARGE_COPY_MIN
+	cmp	count, #LARGE_COPY_MIN
+	b.hs	.Llarge_copy
+.Lnormal_copy:
+#endif
 	cmp	count, #16
 	/*When memory length is less than 16, the accessed are not aligned.*/
 	b.lo	.Ltiny15
