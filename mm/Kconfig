@@ -961,6 +961,15 @@ choice
 	  applications supply the madvise(MADV_HUGEPAGE) hint.
 	  This ensures that hugepages are used only in response to explicit
 	  requests from applications.
+
+	config TRANSPARENT_HUGEPAGE_TMPFS_HUGE_WRITE_SIZE
+		bool "write_size"
+	help
+	  Allocate hugepages of up to the size of a write() or fallocate()
+	  for the tmpfs mount. Page faults get small pages unless the
+	  application supplies the madvise(MADV_HUGEPAGE) hint. This
+	  makes copies to and from tmpfs files faster and doesn't need
+	  more memory than "never".
 endchoice
 
 config THP_SWAP

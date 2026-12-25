@@ -554,12 +554,16 @@ static int shmem_confirm_swap(struct address_space *mapping, pgoff_t index,
  *	also respect madvise() hints;
  * SHMEM_HUGE_ADVISE:
  *	only allocate huge pages if requested with madvise();
+ * SHMEM_HUGE_WRITE_SIZE:
+ *	only allocate huge pages that a write() or fallocate() will fill,
+ *	also respect madvise() hints;
  */
 
 #define SHMEM_HUGE_NEVER	0
 #define SHMEM_HUGE_ALWAYS	1
 #define SHMEM_HUGE_WITHIN_SIZE	2
 #define SHMEM_HUGE_ADVISE	3
+#define SHMEM_HUGE_WRITE_SIZE	4
 
 /*
  * Special values.
@@ -601,6 +605,8 @@ static int shmem_huge __read_mostly = SHMEM_HUGE_DEFAULT;
 #define TMPFS_HUGE_DEFAULT SHMEM_HUGE_WITHIN_SIZE
 #elif defined(CONFIG_TRANSPARENT_HUGEPAGE_TMPFS_HUGE_ADVISE)
 #define TMPFS_HUGE_DEFAULT SHMEM_HUGE_ADVISE
+#elif defined(CONFIG_TRANSPARENT_HUGEPAGE_TMPFS_HUGE_WRITE_SIZE)
+#define TMPFS_HUGE_DEFAULT SHMEM_HUGE_WRITE_SIZE
 #else
 #define TMPFS_HUGE_DEFAULT SHMEM_HUGE_NEVER
 #endif
@@ -631,6 +637,22 @@ static unsigned int shmem_get_orders_within_size(struct inode *inode,
 	return 0;
 }
 
+static unsigned int shmem_get_orders_write_size(pgoff_t index, loff_t write_end)
+{
+	pgoff_t end = DIV_ROUND_UP(write_end, PAGE_SIZE);
+	unsigned int order;
+
+	if (end < index + 2)
+		return 0;
+
+	order = min(ilog2(end - index), MAX_PAGECACHE_ORDER);
+	/* Don't allocate pages in front of the write */
+	if (index)
+		order = min(order, __ffs(index));
+
+	return THP_ORDERS_ALL_FILE_DEFAULT & (BIT(order + 1) - 1);
+}
+
 static unsigned int shmem_huge_global_enabled(struct inode *inode, pgoff_t index,
 					      loff_t write_end, bool shmem_huge_force,
 					      struct vm_area_struct *vma,
@@ -659,6 +681,13 @@ static unsigned int shmem_huge_global_enabled(struct inode *inode, pgoff_t index
 	switch (SHMEM_SB(inode->i_sb)->huge) {
 	case SHMEM_HUGE_ALWAYS:
 		return THP_ORDERS_ALL_FILE_DEFAULT;
+	case SHMEM_HUGE_WRITE_SIZE:
+		/* Page faults and reads don't pass a write_end */
+		if (write_end)
+			return shmem_get_orders_write_size(index, write_end);
+		if (vm_flags & VM_HUGEPAGE)
+			return THP_ORDERS_ALL_FILE_DEFAULT;
+		return 0;
 	case SHMEM_HUGE_WITHIN_SIZE:
 		within_size_orders = shmem_get_orders_within_size(inode,
 				THP_ORDERS_ALL_FILE_DEFAULT, index, write_end);
@@ -690,6 +719,8 @@ static int shmem_parse_huge(const char *str)
 		huge = SHMEM_HUGE_WITHIN_SIZE;
 	else if (!strcmp(str, "advise"))
 		huge = SHMEM_HUGE_ADVISE;
+	else if (!strcmp(str, "write_size"))
+		huge = SHMEM_HUGE_WRITE_SIZE;
 	else if (!strcmp(str, "deny"))
 		huge = SHMEM_HUGE_DENY;
 	else if (!strcmp(str, "force"))
@@ -721,6 +752,8 @@ static const char *shmem_format_huge(int huge)
 		return "within_size";
 	case SHMEM_HUGE_ADVISE:
 		return "advise";
+	case SHMEM_HUGE_WRITE_SIZE:
+		return "write_size";
 	case SHMEM_HUGE_DENY:
 		return "deny";
 	case SHMEM_HUGE_FORCE:
@@ -2830,6 +2863,10 @@ repeat:
 		return 0;
 	}
 
+	/* Only a write() or fallocate() fills the pages up to write_end. */
+	if (sgp != SGP_WRITE && sgp != SGP_FALLOC)
+		write_end = 0;
+
 	/* Find hugepage orders that are allowed for anonymous shmem and tmpfs. */
 	orders = shmem_allowable_huge_orders(inode, vma, index, write_end, false);
 	if (orders > 0) {
@@ -3619,12 +3656,35 @@ shmem_write_begin(const struct kiocb *iocb, struct address_space *mapping,
 	return 0;
 }
 
+/*
+ * With huge=write_size a write() gets folios that it fills. If the copy from
+ * user space ends early, whole pages of a new folio can stay unused. A folio
+ * from fallocate() isn't uptodate either, but dirty.
+ */
+static bool shmem_write_left_unused(struct inode *inode, struct folio *folio,
+				    loff_t end)
+{
+	return SHMEM_SB(inode->i_sb)->huge == SHMEM_HUGE_WRITE_SIZE &&
+	       !folio_test_uptodate(folio) && !folio_test_dirty(folio) &&
+	       folio_next_index(folio) > DIV_ROUND_UP(end, PAGE_SIZE);
+}
+
 static int
 shmem_write_end(const struct kiocb *iocb, struct address_space *mapping,
 		loff_t pos, unsigned len, unsigned copied,
 		struct folio *folio, void *fsdata)
 {
 	struct inode *inode = mapping->host;
+
+	/* The caller tries again with the size that it could copy. */
+	if (copied < len && folio_test_large(folio) &&
+	    shmem_write_left_unused(inode, folio, pos + copied)) {
+		filemap_remove_folio(folio);
+		shmem_recalc_inode(inode, 0, 0);
+		folio_unlock(folio);
+		folio_put(folio);
+		return 0;
+	}
 
 	if (pos + copied > inode->i_size)
 		i_size_write(inode, pos + copied);
@@ -4807,6 +4867,7 @@ static const struct constant_table shmem_param_enums_huge[] = {
 	{"always",	SHMEM_HUGE_ALWAYS },
 	{"within_size",	SHMEM_HUGE_WITHIN_SIZE },
 	{"advise",	SHMEM_HUGE_ADVISE },
+	{"write_size",	SHMEM_HUGE_WRITE_SIZE },
 	{}
 };
 
@@ -5818,6 +5879,7 @@ static ssize_t shmem_enabled_show(struct kobject *kobj,
 	static const int values[] = {
 		SHMEM_HUGE_ALWAYS,
 		SHMEM_HUGE_WITHIN_SIZE,
+		SHMEM_HUGE_WRITE_SIZE,
 		SHMEM_HUGE_ADVISE,
 		SHMEM_HUGE_NEVER,
 		SHMEM_HUGE_DENY,

@@ -389,14 +389,14 @@ is not defined within a valid ``thp_anon``, its policy will default to
 Similarly to ``transparent_hugepage``, you can control the hugepage
 allocation policy for the internal shmem mount by using the kernel parameter
 ``transparent_hugepage_shmem=<policy>``, where ``<policy>`` is one of the
-seven valid policies for shmem (``always``, ``within_size``, ``advise``,
-``never``, ``deny``, and ``force``).
+seven valid policies for shmem (``always``, ``within_size``, ``write_size``,
+``advise``, ``never``, ``deny``, and ``force``).
 
 Similarly to ``transparent_hugepage_shmem``, you can control the default
 hugepage allocation policy for the tmpfs mount by using the kernel parameter
 ``transparent_hugepage_tmpfs=<policy>``, where ``<policy>`` is one of the
-four valid policies for tmpfs (``always``, ``within_size``, ``advise``,
-``never``). The tmpfs mount default policy is ``never``.
+five valid policies for tmpfs (``always``, ``within_size``, ``write_size``,
+``advise``, ``never``). The tmpfs mount default policy is ``never``.
 
 Additionally, Kconfig options are available to set the default hugepage
 policies for shmem (``CONFIG_TRANSPARENT_HUGEPAGE_SHMEM_HUGE_*``) and tmpfs
@@ -453,6 +453,12 @@ within_size
     Only allocate huge page if it will be fully within i_size;
     Always try PMD-sized huge pages first, and fall back to smaller-sized
     huge pages if the PMD-sized huge page allocation fails;
+    Also respect madvise() hints;
+
+write_size
+    Only allocate huge pages that a write() or fallocate() will fill, and
+    small pages for page faults. A file never takes more memory than with
+    ``never``, and st_blksize stays the base page size;
     Also respect madvise() hints;
 
 advise
