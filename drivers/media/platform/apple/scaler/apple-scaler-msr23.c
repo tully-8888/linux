@@ -443,13 +443,92 @@ static u32 msr23_dup(s16 v)
 }
 
 /*
+ * Sharpness: a scaled axis filters the source as if it had first gone through
+ * the 3-tap boost [-a, 1 + 2a, -a], a = sharpness / MSR23_SHARPNESS_DIV, which
+ * lifts the detail near the source's Nyquist frequency and leaves flat areas
+ * as they are. Folded into the polyphase filter, tap k of each phase becomes
+ * w[k] + a * (2 w[k] - w[k - 1] - w[k + 1]): the same 9 taps, so the job costs
+ * the same. Each phase keeps the sum of its taps (its gain on flat areas):
+ * the rounding, and what falls outside the 9 taps, goes to the centre tap.
+ */
+static void msr23_boost(const s32 *v, s32 *w, unsigned int n, unsigned int sharp)
+{
+	unsigned int k;
+
+	for (k = 0; k < n; k++) {
+		s32 l = k ? v[k - 1] : 0, r = k + 1 < n ? v[k + 1] : 0;
+
+		w[k] = v[k] + DIV_ROUND_CLOSEST((s32)sharp * (2 * v[k] - l - r),
+						(s32)MSR23_SHARPNESS_DIV);
+	}
+}
+
+static s32 msr23_sum(const s32 *v, unsigned int n)
+{
+	s32 s = 0;
+
+	while (n--)
+		s += v[n];
+	return s;
+}
+
+/*
+ * The filter's taps and extra word (see msr23_filters[]) for a sharpness:
+ * phases 1-15 one per column, phase 0 in column 0 rows 4-8 (mirrored into
+ * rows 0-3 of the phase), and the half-pixel phase in .extra and column 0
+ * rows 0-3: 9 taps at -4.5 to +3.5 pixels, the last 4 mirroring rows 0-3.
+ */
+static void msr23_sharpen(const struct msr23_filter *f, unsigned int sharp,
+			  s16 taps[MSR23_FILTER_TAPS], s16 *extra)
+{
+	s32 v[10], w[10], d;
+	unsigned int p, k;
+
+	for (p = 1; p < 16; p++) {
+		for (k = 0; k < 9; k++)
+			v[k] = f->taps[k * 16 + p];
+		msr23_boost(v, w, 9, sharp);
+		w[4] += msr23_sum(v, 9) - msr23_sum(w, 9);
+		for (k = 0; k < 9; k++)
+			taps[k * 16 + p] = w[k];
+	}
+
+	/* phase 0, symmetric about tap 4 */
+	for (k = 0; k < 9; k++)
+		v[k] = f->taps[(k < 4 ? 8 - k : k) * 16];
+	msr23_boost(v, w, 9, sharp);
+	w[4] += msr23_sum(v, 9) - msr23_sum(w, 9);
+	for (k = 4; k < 9; k++)
+		taps[k * 16] = w[k];
+
+	/*
+	 * phase 16, symmetric between taps 4 and 5; the engine runs taps 0-8,
+	 * the 10th (the mirror of tap 0) only feeds the boost
+	 */
+	v[0] = f->extra;
+	for (k = 0; k < 4; k++)
+		v[k + 1] = f->taps[k * 16];
+	for (k = 0; k < 5; k++)
+		v[9 - k] = v[k];
+	msr23_boost(v, w, 10, sharp);
+	d = msr23_sum(v, 9) - msr23_sum(w, 9);
+	w[4] += d / 2;
+	w[0] += d - d / 2 * 2;
+	*extra = w[0];
+	for (k = 0; k < 4; k++)
+		taps[k * 16] = w[k + 1];
+}
+
+/*
  * One axis of the scaler (block 8: the vertical half at +0x80, the
  * horizontal half at +0x400): step and inverse in Q22 (the vertical half at
  * 20-bit precision), initial phase when upscaling, de-ringing, and the filter
- * of the first bin whose ratio is at least the step.
+ * of the first bin whose ratio is at least the step, sharpened when the axis
+ * is scaled and the job asks for it.
  * A Y'CbCr source at 1:1 runs no filter.
  */
-static int msr23_axis(u32 *img, u32 src, u32 dst, bool horizontal, bool yuv_src)
+static int msr23_axis(u32 *img, u32 src, u32 dst, bool horizontal, bool yuv_src,
+		      const struct msr23_job *job)
 {
 	u32 b = MSR23_B8 + (horizontal ? 0x400 : 0x80);
 	unsigned int prec = horizontal ? 22 : 20, i;
@@ -484,9 +563,18 @@ static int msr23_axis(u32 *img, u32 src, u32 dst, bool horizontal, bool yuv_src)
 			}
 		if (!f)
 			return -EINVAL;
-		for (i = 0; i < MSR23_FILTER_TAPS; i++)
-			W(img, b + 0x100 + 4 * i, msr23_dup(f->taps[i]));
-		W(img, b + 0x340, msr23_dup(f->extra));
+		if (scaled && job->sharpness) {
+			s16 taps[MSR23_FILTER_TAPS], extra;
+
+			msr23_sharpen(f, job->sharpness, taps, &extra);
+			for (i = 0; i < MSR23_FILTER_TAPS; i++)
+				W(img, b + 0x100 + 4 * i, msr23_dup(taps[i]));
+			W(img, b + 0x340, msr23_dup(extra));
+		} else {
+			for (i = 0; i < MSR23_FILTER_TAPS; i++)
+				W(img, b + 0x100 + 4 * i, msr23_dup(f->taps[i]));
+			W(img, b + 0x340, msr23_dup(f->extra));
+		}
 	}
 	return 0;
 }
@@ -698,6 +786,8 @@ int msr23_check(const struct msr23_job *job)
 			return -EINVAL;
 	}
 	if (job->film_grain_en && msr23_check_film_grain(&job->film_grain))
+		return -EINVAL;
+	if (job->sharpness > MSR23_SHARPNESS_MAX)
 		return -EINVAL;
 	return 0;
 }
@@ -1194,9 +1284,9 @@ int msr23_build_cached(const struct msr23_job *job, u32 *img, struct msr23_built
 				  (u32)o.left / d->hs * 2 * ybpp;
 	}
 
-	ret = msr23_axis(img, sh, dh, false, yuv_src);
+	ret = msr23_axis(img, sh, dh, false, yuv_src, job);
 	if (!ret)
-		ret = msr23_axis(img, sw, dw, true, yuv_src);
+		ret = msr23_axis(img, sw, dw, true, yuv_src, job);
 	if (ret)
 		return ret;
 	W(img, MSR23_B8 + 0x4e4, 1);

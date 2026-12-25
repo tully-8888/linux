@@ -48,6 +48,14 @@
 /* NC buffer pages. */
 #define MSR23_NC_PAGE		0x4000
 
+/*
+ * Sharpness of the scaled axes: the boost of the source's detail is
+ * sharpness / MSR23_SHARPNESS_DIV. At the top value the largest tap stays
+ * below 2.0 (8192 in Q12).
+ */
+#define MSR23_SHARPNESS_MAX	15
+#define MSR23_SHARPNESS_DIV	32
+
 /**
  * struct msr23_block - one block of a job
  * @id: block (register group) id
@@ -95,6 +103,8 @@ struct msr23_pic {
  * @film_grain_en: @film_grain was set (a stateless AV1 decode feeds it)
  * @film_grain: AV1 film grain parameters of the source frame, synthesised
  *	and added by block 4 when V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN is set
+ * @sharpness: detail boost of the scaled axes, 0 (none: the filters as
+ *	designed) to MSR23_SHARPNESS_MAX
  *
  * The rectangles are in pixels, with even origins and sizes.
  */
@@ -107,6 +117,7 @@ struct msr23_job {
 	bool full;
 	bool film_grain_en;
 	struct v4l2_ctrl_av1_film_grain film_grain;
+	u8 sharpness;
 };
 
 /**
