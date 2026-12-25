@@ -4,7 +4,9 @@
  */
 
 #include <linux/linkage.h>
+#include <linux/sizes.h>
 
+#include <asm/asm-offsets.h>
 #include <asm/asm-uaccess.h>
 #include <asm/assembler.h>
 #include <asm/cache.h>
@@ -58,6 +60,10 @@
 	USER_CPY(9996f, 1, cpyfewt [\dst]!, [\src]!, \count!)
 	.endm
 
+#ifndef CONFIG_KASAN_HW_TAGS
+#define LARGE_COPY_MIN SZ_16K
+#endif
+
 end	.req	x5
 srcin	.req	x15
 SYM_FUNC_START(__arch_copy_to_user)
@@ -66,6 +72,70 @@ SYM_FUNC_START(__arch_copy_to_user)
 #include "copy_template.S"
 	mov	x0, #0
 	ret
+
+#ifdef LARGE_COPY_MIN
+	/*
+	 * Store pairs only where privileged stores check the same permissions
+	 * as STTR. Keep tag checks, protection keys and GCS on the usual path.
+	 * raw_copy_to_user() has already masked the user pointer.
+	 */
+.Llarge_copy:
+alternative_if ARM64_HAS_S1POE
+	b	.Lnormal_copy
+alternative_else_nop_endif
+alternative_if ARM64_HAS_GCS
+	b	.Lnormal_copy
+alternative_else_nop_endif
+#ifdef CONFIG_ARM64_MTE
+	get_current_task tmp1
+	ldr	tmp1, [tmp1, #THREAD_SCTLR_USER]
+	tst	tmp1, #SCTLR_EL1_TCF0_MASK
+	b.ne	.Lnormal_copy
+#endif
+	/* A pair must never straddle a page or a tag granule. */
+1:	tst	dst, #15
+	b.eq	2f
+	ldrb	tmp1w, [src], #1
+	USER(9998f, sttrb tmp1w, [dst])
+	add	dst, dst, #1
+	sub	count, count, #1
+	b	1b
+2:	/* LDNP may ignore the address dependency on src. */
+	dmb	ishld
+alternative_if ARM64_HAS_PAN
+	SET_PSTATE_PAN(0)
+alternative_else_nop_endif
+	/* Each completed pair advances dst, including on the fault path. */
+3:	ldnp	A_l, A_h, [src]
+	ldnp	B_l, B_h, [src, #16]
+	ldnp	C_l, C_h, [src, #32]
+	ldnp	D_l, D_h, [src, #48]
+	USER(9995f, stp A_l, A_h, [dst], #16)
+	USER(9995f, stp B_l, B_h, [dst], #16)
+	USER(9995f, stp C_l, C_h, [dst], #16)
+	USER(9995f, stp D_l, D_h, [dst], #16)
+	add	src, src, #64
+	sub	count, count, #64
+	cmp	count, #64
+	b.hs	3b
+4:	cmp	count, #16
+	b.lo	5f
+	ldp	A_l, A_h, [src], #16
+	USER(9995f, stp A_l, A_h, [dst], #16)
+	sub	count, count, #16
+	b	4b
+5:
+alternative_if ARM64_HAS_PAN
+	SET_PSTATE_PAN(1)
+alternative_else_nop_endif
+	b	.Ltiny15
+
+9995:
+alternative_if ARM64_HAS_PAN
+	SET_PSTATE_PAN(1)
+alternative_else_nop_endif
+	b	9998f
+#endif
 
 	// Exception fixups
 9996:	b.cs	9997f
