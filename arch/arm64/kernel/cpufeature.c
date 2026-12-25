@@ -100,6 +100,8 @@
 #include <asm/spectre.h>
 /* Kernel representation of AT_HWCAP and AT_HWCAP2 */
 static DECLARE_BITMAP(elf_hwcap, MAX_CPU_FEATURES) __read_mostly;
+/* The ones in elf_hwcap that say there is SME */
+static DECLARE_BITMAP(sme_elf_hwcap, MAX_CPU_FEATURES) __ro_after_init;
 
 #ifdef CONFIG_COMPAT
 #define COMPAT_ELF_HWCAP_DEFAULT	\
@@ -3472,11 +3474,20 @@ static const struct arm64_cpu_capabilities compat_elf_hwcaps[] = {
 	{},
 };
 
+static bool is_sme_hwcap(const struct arm64_cpu_capabilities *cap)
+{
+	return cap->sys_reg == SYS_ID_AA64SMFR0_EL1 ||
+	       (cap->sys_reg == SYS_ID_AA64PFR1_EL1 &&
+		cap->field_pos == ID_AA64PFR1_EL1_SME_SHIFT);
+}
+
 static void cap_set_elf_hwcap(const struct arm64_cpu_capabilities *cap)
 {
 	switch (cap->hwcap_type) {
 	case CAP_HWCAP:
 		cpu_set_feature(cap->hwcap);
+		if (is_sme_hwcap(cap))
+			set_bit(cap->hwcap, sme_elf_hwcap);
 		break;
 #ifdef CONFIG_COMPAT
 	case CAP_COMPAT_HWCAP:
@@ -4068,6 +4079,22 @@ bool cpu_have_feature(unsigned int num)
 }
 EXPORT_SYMBOL_GPL(cpu_have_feature);
 
+/* What the current task is told, rather than what the system has. */
+bool cpu_feature_visible(unsigned int num)
+{
+	return cpu_have_feature(num) &&
+	       (task_sees_sme(current) || !test_bit(num, sme_elf_hwcap));
+}
+
+static unsigned long visible_elf_hwcap(unsigned int word)
+{
+	unsigned long hwcap = elf_hwcap[word];
+
+	if (!task_sees_sme(current))
+		hwcap &= ~sme_elf_hwcap[word];
+	return hwcap;
+}
+
 unsigned long cpu_get_elf_hwcap(void)
 {
 	/*
@@ -4075,17 +4102,17 @@ unsigned long cpu_get_elf_hwcap(void)
 	 * note that for userspace compatibility we guarantee that bits 62
 	 * and 63 will always be returned as 0.
 	 */
-	return elf_hwcap[0];
+	return visible_elf_hwcap(0);
 }
 
 unsigned long cpu_get_elf_hwcap2(void)
 {
-	return elf_hwcap[1];
+	return visible_elf_hwcap(1);
 }
 
 unsigned long cpu_get_elf_hwcap3(void)
 {
-	return elf_hwcap[2];
+	return visible_elf_hwcap(2);
 }
 
 static void __init setup_boot_cpu_capabilities(void)
@@ -4319,6 +4346,13 @@ static int emulate_sys_reg(u32 id, u64 *valp)
 		 * (e.g, ID_AFR0_EL1) or reserved RAZ.
 		 */
 		*valp = 0;
+
+	if (!task_sees_sme(current)) {
+		if (id == SYS_ID_AA64PFR1_EL1)
+			*valp &= ~ID_AA64PFR1_EL1_SME_MASK;
+		else if (id == SYS_ID_AA64SMFR0_EL1)
+			*valp = 0;
+	}
 	return 0;
 }
 

@@ -620,6 +620,7 @@ static inline unsigned int sme_get_vl(void)
 	return vl;
 }
 
+bool task_sees_sme(struct task_struct *task);
 extern void sme_alloc(struct task_struct *task, bool flush);
 extern int sme_set_current_vl(unsigned long arg);
 extern int sme_get_current_vl(void);
@@ -772,6 +773,7 @@ static inline void sme_smstart_sm(void) { }
 static inline void sme_smstop_sm(void) { }
 static inline void sme_smstop(void) { }
 
+static inline bool task_sees_sme(struct task_struct *task) { return false; }
 static inline void sme_alloc(struct task_struct *task, bool flush) { }
 static inline void sme_setup(void) { }
 static inline unsigned int sme_get_vl(void) { return 0; }

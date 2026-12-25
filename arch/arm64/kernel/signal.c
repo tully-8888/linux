@@ -908,7 +908,7 @@ static int parse_user_sigframe(struct user_ctxs *user,
 			break;
 
 		case SVE_MAGIC:
-			if (!system_supports_sve() && !system_supports_sme())
+			if (!system_supports_sve() && !task_sees_sme(current))
 				goto invalid;
 
 			if (user->sve)
@@ -930,7 +930,7 @@ static int parse_user_sigframe(struct user_ctxs *user,
 			break;
 
 		case ZA_MAGIC:
-			if (!system_supports_sme())
+			if (!task_sees_sme(current))
 				goto invalid;
 
 			if (user->za)
@@ -941,7 +941,7 @@ static int parse_user_sigframe(struct user_ctxs *user,
 			break;
 
 		case ZT_MAGIC:
-			if (!system_supports_sme2())
+			if (!system_supports_sme2() || !task_sees_sme(current))
 				goto invalid;
 
 			if (user->zt)
@@ -1126,8 +1126,13 @@ static int restore_sigframe(struct pt_regs *regs,
 	if (err == 0 && system_supports_fpmr() && user.fpmr)
 		err = restore_fpmr_context(&user);
 
-	if (err == 0 && system_supports_sme() && user.za)
-		err = restore_za_context(&user);
+	if (err == 0 && system_supports_sme()) {
+		/* The handler may have asked for SME after its frame was made */
+		if (user.za)
+			err = restore_za_context(&user);
+		else
+			current->thread.svcr &= ~SVCR_ZA_MASK;
+	}
 
 	if (err == 0 && system_supports_sme2() && user.zt)
 		err = restore_zt_context(&user);
@@ -1245,6 +1250,7 @@ badframe:
 static int setup_sigframe_layout(struct rt_sigframe_user_layout *user,
 				 bool add_all)
 {
+	bool sme = add_all ? system_supports_sme() : task_sees_sme(current);
 	int err;
 
 	if (system_supports_fpsimd()) {
@@ -1271,7 +1277,7 @@ static int setup_sigframe_layout(struct rt_sigframe_user_layout *user,
 	}
 #endif
 
-	if (system_supports_sve() || system_supports_sme()) {
+	if (system_supports_sve() || sme) {
 		unsigned int vq = 0;
 
 		if (add_all || current->thread.fp_type == FP_STATE_SVE ||
@@ -1297,7 +1303,7 @@ static int setup_sigframe_layout(struct rt_sigframe_user_layout *user,
 			return err;
 	}
 
-	if (system_supports_sme()) {
+	if (sme) {
 		unsigned int vl;
 		unsigned int vq = 0;
 

@@ -86,6 +86,7 @@ void arch_setup_new_exec(void);
 #define TIF_LAZY_MMU_PENDING	31	/* Ops pending for lazy mmu mode exit */
 #define TIF_APPLE_APFLG		32	/* Apple x86 parity/adjust flags enabled */
 #define TIF_TPIDRRO_CPU		33	/* Expose logical CPU index in TPIDRRO_EL0 */
+#define TIF_SME_VL_SET		34	/* SME vector length was asked for */
 
 #define _TIF_SIGPENDING		(1 << TIF_SIGPENDING)
 #define _TIF_NEED_RESCHED	(1 << TIF_NEED_RESCHED)

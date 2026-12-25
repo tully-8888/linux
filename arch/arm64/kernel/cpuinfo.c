@@ -315,7 +315,7 @@ static int c_show(struct seq_file *m, void *v)
 #endif /* CONFIG_COMPAT */
 	} else {
 		for (j = 0; j < ARRAY_SIZE(hwcap_str); j++)
-			if (cpu_have_feature(j))
+			if (cpu_feature_visible(j))
 				seq_printf(m, " %s", hwcap_str[j]);
 	}
 	seq_puts(m, "\n");

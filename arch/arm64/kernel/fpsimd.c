@@ -885,6 +885,9 @@ int vec_set_vector_length(struct task_struct *task, enum vec_type type,
 	update_tsk_thread_flag(task, vec_vl_inherit_flag(type),
 			       flags & PR_SVE_VL_INHERIT);
 
+	if (type == ARM64_VEC_SME && !onexec)
+		set_tsk_thread_flag(task, TIF_SME_VL_SET);
+
 	return 0;
 }
 
@@ -1220,6 +1223,19 @@ void cpu_enable_fa64(const struct arm64_cpu_capabilities *__always_unused p)
 		       SYS_SMCR_EL1);
 }
 
+static bool sme_opt_in __ro_after_init;
+
+/*
+ * Userspace that takes SME to imply SVE runs SVE instructions outside
+ * streaming mode and dies of SIGILL where there is no SVE. On such systems
+ * only a task whose SME vector length was asked for gets to see SME.
+ */
+bool task_sees_sme(struct task_struct *task)
+{
+	return system_supports_sme() &&
+	       (!sme_opt_in || test_tsk_thread_flag(task, TIF_SME_VL_SET));
+}
+
 void __init sme_setup(void)
 {
 	struct vl_info *info = &vl_info[ARM64_VEC_SME];
@@ -1260,6 +1276,12 @@ void __init sme_setup(void)
 		info->max_vl);
 	pr_info("SME: default vector length %u bytes per vector\n",
 		get_sme_default_vl());
+
+	/* An SME version on the command line shows it to every task. */
+	sme_opt_in = !system_supports_sve() &&
+		     !(id_aa64pfr1_override.mask & ID_AA64PFR1_EL1_SME_MASK);
+	if (sme_opt_in)
+		pr_info("SME: no SVE, hidden from tasks that set no SME vector length\n");
 }
 
 void sme_suspend_exit(void)
@@ -1428,7 +1450,7 @@ void sme_enable_dvmsync(void)
 void do_sme_acc(unsigned long esr, struct pt_regs *regs)
 {
 	/* Even if we chose not to use SME, the hardware could still trap: */
-	if (unlikely(!system_supports_sme()) || WARN_ON(is_compat_task())) {
+	if (unlikely(!task_sees_sme(current)) || WARN_ON(is_compat_task())) {
 		force_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);
 		return;
 	}
@@ -1610,6 +1632,8 @@ static void fpsimd_flush_thread_vl(enum vec_type type)
 	 * try to fudge thread.sve_vl to a safe value here.
 	 */
 	vl = task_get_vl_onexec(current, type);
+	if (type == ARM64_VEC_SME)
+		update_thread_flag(TIF_SME_VL_SET, vl);
 	if (!vl)
 		vl = get_default_vl(type);
 
@@ -1644,13 +1668,17 @@ void fpsimd_flush_thread(void)
 	memset(&current->thread.uw.fpsimd_state, 0,
 	       sizeof(current->thread.uw.fpsimd_state));
 
-	if (system_supports_sve()) {
-		clear_thread_flag(TIF_SVE);
-
-		/* Defer kfree() while in atomic context */
+	/*
+	 * Streaming mode uses sve_state too, and either vector length can grow
+	 * here. Defer kfree() while in atomic context.
+	 */
+	if (system_supports_sve() || system_supports_sme()) {
 		sve_state = current->thread.sve_state;
 		current->thread.sve_state = NULL;
+	}
 
+	if (system_supports_sve()) {
+		clear_thread_flag(TIF_SVE);
 		fpsimd_flush_thread_vl(ARM64_VEC_SVE);
 	}
 
