@@ -3609,7 +3609,7 @@ static void v27_3plane_overlay_and_cursor_test(struct kunit *test)
 		struct apple_plane_state old_ps[3], new_ps[3];
 		struct __drm_planes_state pstates[3];
 		struct drm_framebuffer fb_primary, fb_cursor, fb_overlay;
-		struct drm_atomic_commit commit;
+		struct apple_atomic_state commit;
 		struct iomfb_atomic_input in;
 	} *f;
 	enum drm_plane_type type;
@@ -3774,9 +3774,9 @@ static void v27_3plane_overlay_and_cursor_test(struct kunit *test)
 	f->p[1].base.type = DRM_PLANE_TYPE_CURSOR;
 	f->p[1].cursor = true;
 	f->p[2].base.type = DRM_PLANE_TYPE_OVERLAY;
-	f->commit.dev = drm;
-	f->commit.crtcs = &f->crtcs;
-	f->commit.planes = f->pstates;
+	f->commit.base.dev = drm;
+	f->commit.base.crtcs = &f->crtcs;
+	f->commit.base.planes = f->pstates;
 
 	/* Primary + Cursor active, Overlay inactive (even if attached to CRTC): no BIT(2). */
 	f->new_ps[0].base.crtc = &f->crtc;
@@ -3789,7 +3789,7 @@ static void v27_3plane_overlay_and_cursor_test(struct kunit *test)
 	f->new_ps[2].base.crtc = &f->crtc;
 	f->new_ps[2].base.fb = NULL;
 	f->new_ps[2].base.visible = false;
-	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit.base), 0);
 	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1)));
 	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)(BIT(0) | BIT(1)));
 	iomfb_atomic_input_put(&f->in);
@@ -3800,7 +3800,7 @@ static void v27_3plane_overlay_and_cursor_test(struct kunit *test)
 	f->new_ps[1].base.fb = NULL;
 	f->new_ps[1].base.visible = false;
 	f->new_ps[1].publish = true;
-	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit.base), 0);
 	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1)));
 	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)BIT(0));
 	iomfb_atomic_input_put(&f->in);
@@ -3809,10 +3809,21 @@ static void v27_3plane_overlay_and_cursor_test(struct kunit *test)
 	f->new_ps[1].base.fb = &f->fb_cursor;
 	f->new_ps[1].base.visible = true;
 
+	/* An in-fence timeout falls back without changing the CRTC state. */
+	f->cs.async_flip = true;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit.base), 0);
+	KUNIT_EXPECT_TRUE(test, f->in.async_flip);
+	iomfb_atomic_input_put(&f->in);
+	f->commit.fence_timeout = true;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit.base), 0);
+	KUNIT_EXPECT_FALSE(test, f->in.async_flip);
+	iomfb_atomic_input_put(&f->in);
+	f->cs.async_flip = false;
+
 	/* Overlay active: binds BIT(2) in both slots and shown. */
 	f->new_ps[2].base.fb = &f->fb_overlay;
 	f->new_ps[2].base.visible = true;
-	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit.base), 0);
 	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1) | BIT(2)));
 	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)(BIT(0) | BIT(1) | BIT(2)));
 	iomfb_atomic_input_put(&f->in);
@@ -3824,7 +3835,7 @@ static void v27_3plane_overlay_and_cursor_test(struct kunit *test)
 	f->new_ps[2].base.crtc = NULL;
 	f->new_ps[2].base.fb = NULL;
 	f->new_ps[2].base.visible = false;
-	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit), 0);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&f->in, &f->crtc, &f->commit.base), 0);
 	KUNIT_EXPECT_EQ(test, f->in.slots, (u32)(BIT(0) | BIT(1) | BIT(2)));
 	KUNIT_EXPECT_EQ(test, f->in.shown, (u32)(BIT(0) | BIT(1)));
 	KUNIT_EXPECT_NULL(test, f->in.fb[2]);
@@ -3988,6 +3999,9 @@ static void v27_async_swap_wire_and_gating_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wire->swap.async_swap, (u8)1);
 	KUNIT_EXPECT_EQ(test, wire->swap.async_swap_hw, (u8)1);
 	KUNIT_EXPECT_EQ(test, wire->swap.brightness_update, (u8)0);
+	iomfb_v27_apply_async_swap(&wire->swap, false);
+	KUNIT_EXPECT_EQ(test, wire->swap.async_swap, (u8)0);
+	KUNIT_EXPECT_EQ(test, wire->swap.async_swap_hw, (u8)0);
 
 	iomfb_serialize_present_v27_a407(wire_a407, req);
 	iomfb_v27_apply_async_swap(&wire_a407->swap, true);
@@ -4019,7 +4033,10 @@ static void v27_async_flip_atomic_check_test(struct kunit *test)
 	platform_set_drvdata(pdev, dcp);
 
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	KUNIT_EXPECT_FALSE(test, dcp_async_page_flip_supported(NULL));
+	KUNIT_EXPECT_FALSE(test, dcp_async_page_flip_supported(pdev));
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
 	KUNIT_EXPECT_TRUE(test, dcp_async_page_flip_supported(pdev));
 	KUNIT_EXPECT_TRUE(test, dcp_async_flip_allowed(pdev));
 
@@ -4036,7 +4053,7 @@ static void v27_async_flip_atomic_check_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_async_page_flip_supported(pdev));
 	KUNIT_EXPECT_FALSE(test, dcp_async_flip_allowed(pdev));
 
-	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
 	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
 	KUNIT_EXPECT_FALSE(test, dcp_async_page_flip_supported(pdev));
 

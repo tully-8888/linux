@@ -25,6 +25,8 @@ struct apple_atomic_state {
 	u32 failed_routes;
 	/* Presents the standing frame at a new level (drm_crtc_set_brightness()) */
 	bool brightness_only;
+	/* An unfinished buffer must not request an immediate flip. */
+	bool fence_timeout;
 	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
 	struct list_head reservations;
 };

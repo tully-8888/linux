@@ -1485,8 +1485,8 @@ void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t prese
 }
 
 /*
- * Complete the event of a commit that sent no swap, at @now. Nothing new
- * reached the panel, so report the flip sequence as it stands
+ * Complete a commit with no swap or an immediate swap between vblanks.
+ * Neither implies a new vblank, so report the flip sequence as it stands
  * (dcp_crtc_flip_seq_at()) rather than 0, and leave the flip clock to the
  * swaps: the next flip still counts its refresh periods from the previous one.
  */
@@ -1507,6 +1507,7 @@ void dcp_drm_crtc_no_swap(struct apple_dcp *dcp, ktime_t now)
 			drm_crtc_send_vblank_event(&crtc->base, e);
 		}
 		crtc->event = NULL;
+		dcp->swap_start = KTIME_MIN;
 	}
 	spin_unlock_irqrestore(&crtc->base.dev->event_lock, flags);
 }

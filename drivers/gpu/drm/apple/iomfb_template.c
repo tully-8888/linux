@@ -487,11 +487,11 @@ static u64 dcp_flip_clock_sample(ktime_t *mono)
  * Pair continuous and monotonic clocks before dispatch. The acknowledgment
  * can be processed after scanout.
  */
-static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
+static void dcp_flip_clock_start(struct apple_dcp *dcp, const struct dcp_swap_v27 *swap)
 {
 	struct dcp_flip_clock *clock = &dcp->flip_clock;
 
-	clock->id = id;
+	clock->id = swap->swap_id;
 	clock->ticks = dcp_flip_clock_sample(&clock->mono);
 	if (clock->ticks) {
 		clock->last_mono = clock->mono;
@@ -500,7 +500,8 @@ static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
 		/* Read before an interruption of unknown length. */
 		clock->mono = KTIME_MIN;
 	}
-	clock->period_ns = READ_ONCE(dcp->flip_period_ns);
+	/* An immediate flip says nothing about a fixed-rate display's latch. */
+	clock->period_ns = swap->async_swap ? 0 : READ_ONCE(dcp->flip_period_ns);
 	clock->gen = READ_ONCE(dcp->flip_gen);
 }
 
@@ -628,19 +629,23 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 static void dcp_v27_swap_async_apply(struct apple_dcp *dcp,
 				     const struct dcp_swap_submit_req_h17p *request,
-				     struct dcp_swap_v27 *swap, bool async_swap)
+				     struct dcp_swap_v27 *swap)
 {
+	struct iomfb_transaction *tx = dcp->iomfb.active;
 	bool edr_active = dcp->output_edr || READ_ONCE(dcp->edr_ramping) ||
 			  swap->bl_flags[2];
 	bool hw_async;
 
-	hw_async = iomfb_v27_async_swap_eligible(async_swap,
+	lockdep_assert_held(&dcp->iomfb.lock);
+	hw_async = iomfb_v27_async_swap_eligible(tx && tx->async_flip,
 						 request->swap.swap_enabled,
 						 request->surf_null[0],
 						 swap->brightness_update,
 						 edr_active,
 						 READ_ONCE(dcp->peer_active));
 	iomfb_v27_apply_async_swap(swap, hw_async);
+	if (tx)
+		tx->async_flip = hw_async;
 }
 #endif
 
@@ -668,11 +673,9 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 
 	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-		bool async_swap = dcp->v27_async_swap;
 		u8 brightness_update;
 		u64 brightness_nits;
 
-		dcp->v27_async_swap = false;
 		if (!iomfb_apply_backlight_v27(dcp, request, &brightness_update,
 					       &brightness_nits)) {
 			if (cb)
@@ -691,9 +694,8 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 						    dcp->present_v27_a407.swap.brightness_update,
 						    dcp->edr_present_sdr);
 			dcp_v27_swap_async_apply(dcp, request,
-						 &dcp->present_v27_a407.swap,
-						 async_swap);
-			dcp_flip_clock_start(dcp, request->swap.swap_id);
+						 &dcp->present_v27_a407.swap);
+			dcp_flip_clock_start(dcp, &dcp->present_v27_a407.swap);
 			dcp_push(dcp, oob, &dcp_methods[dcpep_swap_submit],
 				 sizeof(struct dcp_swap_submit_req_v27_a407),
 				 sizeof(struct dcp_swap_submit_resp_h17p),
@@ -709,9 +711,8 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			dcp_edr_prepare_v27(dcp, &dcp->present_v27.swap,
 					    dcp->present_v27.swap.brightness_update,
 					    dcp->edr_present_sdr);
-		dcp_v27_swap_async_apply(dcp, request, &dcp->present_v27.swap,
-					 async_swap);
-		dcp_flip_clock_start(dcp, request->swap.swap_id);
+		dcp_v27_swap_async_apply(dcp, request, &dcp->present_v27.swap);
+		dcp_flip_clock_start(dcp, &dcp->present_v27.swap);
 		data = &dcp->present_v27;
 #else
 		iomfb_serialize_present_h17p(&dcp->present_h17p, request);
@@ -1169,7 +1170,13 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		/* H17 firmware says whether the swap reached the screen; older firmware cannot. */
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_complete(dcp, id, !DCP_FW_H17(DCP_FW_VER) || shown);
-		dcp_drm_crtc_page_flip_at(dcp, now, presented);
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		/* Multiple immediate flips can complete during one refresh. */
+		if (dcp->iomfb.active && dcp->iomfb.active->async_flip)
+			dcp_drm_crtc_no_swap(dcp, presented == KTIME_MIN ? now : presented);
+		else
+#endif
+			dcp_drm_crtc_page_flip_at(dcp, now, presented);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (shown) {
 			if (dcp_v27_idle_cache_supported(dcp))
@@ -4344,7 +4351,6 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	struct DCP_FW_NAME(dcp_swap_start_resp) *resp = data;
 
 	if (!resp || resp->ret || (dcp_is_ext26(dcp) && !resp->swap_id)) {
-		dcp->v27_async_swap = false;
 		dcp_present_rejected(dcp);
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_abort(dcp);
@@ -4355,7 +4361,6 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	}
 	/* The attachment its SwapStart carries (do_swap()). */
 	if (!dcp_present_begin(dcp, resp->swap_id, (unsigned long)cookie)) {
-		dcp->v27_async_swap = false;
 		dcp_present_rejected(dcp);
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_abort(dcp);
@@ -4424,7 +4429,6 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 		dcp_swap_start(dcp, false, &start_req, dcp_swap_started,
 			       (void *)(unsigned long)dcp_present_attachment(dcp));
 	} else {
-		dcp->v27_async_swap = false;
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_abort(dcp);
 		dcp_drm_crtc_vblank(dcp->crtc);
@@ -4472,7 +4476,6 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 		dcp_swap_start(dcp, false, &start_req, dcp_swap_started,
 			       (void *)(unsigned long)dcp_present_attachment(dcp));
 	} else {
-		dcp->v27_async_swap = false;
 		if (!dcp_indicator_scanout_held(dcp))
 			dcp_indicator_swap_abort(dcp);
 		dcp_drm_crtc_vblank(dcp->crtc);
@@ -4609,7 +4612,6 @@ static bool dcp_gamma_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_
 #if DCP_FW_H17(DCP_FW_VER)
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp)
 {
-	dcp->v27_async_swap = false;
 	do_swap(dcp, NULL, NULL);
 }
 
@@ -4622,7 +4624,6 @@ void iomfb_present_matrix_h17p(struct apple_dcp *dcp)
 		.location = 9,
 	};
 
-	dcp->v27_async_swap = false;
 	dcp_ctm_to_fw(mat.matrix, NULL);
 	iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
 }
@@ -5669,7 +5670,6 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	color_mgmt_changed = crtc_state->color_mgmt_changed;
 #endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	dcp->v27_async_swap = false;
 	{
 		s64 period = 0;
 
@@ -5998,7 +5998,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 				  req->swap.swap_enabled == BIT(0) &&
 				  !req->surf_null[0];
 
-		dcp->v27_async_swap = async_swap;
+		if (dcp->iomfb.active)
+			dcp->iomfb.active->async_flip = async_swap;
 		iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode,
 					 in->primary_only && !async_swap,
 					 primary_fb, req);

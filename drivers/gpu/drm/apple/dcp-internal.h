@@ -151,6 +151,8 @@ struct iomfb_transaction {
 	bool backlight_failed;
 	bool brightness_only;
 	bool presentation;
+	/* Immediate flip requested by this present, then as sent (iomfb.lock). */
+	bool async_flip;
 	bool completed;
 	/* A paced rate's frame time (dcp_paced_rates()); 0 sends at once. */
 	u32 pace_ns;
@@ -1293,8 +1295,6 @@ struct apple_dcp {
 	 * that table). Everywhere else A408 and the records above, as before.
 	 */
 	bool v27_a407;
-	/* Next firmware-27 single-surface swap requests hardware immediate flip. */
-	bool v27_async_swap;
 	struct dcp_swap_submit_req_v27_a407 present_v27_a407;
 	struct dcp_swap_submit_req_v27_a407 peer_present_v27_a407;
 

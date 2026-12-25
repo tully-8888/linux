@@ -8302,7 +8302,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	in->enable = crtc_state->enable;
 	in->active = crtc_state->active;
 	in->vrr_enabled = crtc_state->vrr_enabled;
-	in->async_flip = crtc_state->async_flip;
+	in->async_flip = crtc_state->async_flip && !to_apple_atomic_state(commit)->fence_timeout;
 	in->planes_changed = crtc_state->planes_changed || detached;
 	in->color_mgmt_changed = crtc_state->color_mgmt_changed;
 	if (crtc_state->ctm) {
@@ -10353,19 +10353,21 @@ bool dcp_cursor_resync(struct platform_device *pdev)
 
 bool dcp_async_page_flip_supported(struct platform_device *pdev)
 {
-	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 
 	return dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G;
+	       iomfb_uses_queue(dcp) && dcp->v27_methods &&
+	       dcp->v27_methods[dcpep_swap_submit].tag[0];
 }
 
 bool dcp_async_flip_allowed(struct platform_device *pdev)
 {
-	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	struct apple_dcp *dcp;
 
-	return dcp_async_page_flip_supported(pdev) &&
-	       !READ_ONCE(dcp->peer_active) &&
-	       !READ_ONCE(dcp->boot_surface_pending);
+	if (!dcp_async_page_flip_supported(pdev))
+		return false;
+	dcp = platform_get_drvdata(pdev);
+	return !READ_ONCE(dcp->peer_active) && !READ_ONCE(dcp->boot_surface_pending);
 }
 
 void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)

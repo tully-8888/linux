@@ -157,10 +157,8 @@ static inline bool iomfb_v27_async_swap_eligible(bool requested,
 static inline void iomfb_v27_apply_async_swap(struct dcp_swap_v27 *swap,
 					      bool async_swap)
 {
-	if (!async_swap)
-		return;
-	swap->async_swap = 1;
-	swap->async_swap_hw = 1;
+	swap->async_swap = async_swap;
+	swap->async_swap_hw = async_swap;
 }
 /* D003 extended bandwidth reply: the short reply plus its scratch slot */
 struct dcp_v27_rt_bw_extended_reply {

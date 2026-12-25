@@ -912,6 +912,7 @@ static void apple_atomic_state_clear(struct drm_atomic_commit *state)
 	drm_atomic_commit_default_clear(state);
 	to_apple_atomic_state(state)->failed_routes = 0;
 	to_apple_atomic_state(state)->brightness_only = false;
+	to_apple_atomic_state(state)->fence_timeout = false;
 }
 
 static void apple_atomic_state_free(struct drm_atomic_commit *state)
@@ -1011,8 +1012,11 @@ static int apple_wait_for_fences(struct drm_device *dev,
 		ret = dma_fence_wait_timeout(fence, pre_swap, left);
 		if (ret < 0)
 			return ret;
-		if (!ret)
+		if (!ret) {
+			/* Fall back to a normal swap without modifying published state. */
+			to_apple_atomic_state(state)->fence_timeout = true;
 			apple_warn_fence_timeout(dev, plane, fence);
+		}
 
 		dma_fence_put(fence);
 		new_plane_state->fence = NULL;
@@ -1345,8 +1349,7 @@ apple_async_flip_fb_compatible(const struct drm_framebuffer *old_fb,
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_async_flip_fb_compatible);
 
-static int apple_atomic_check_async_flip(struct drm_device *dev,
-					 struct drm_atomic_commit *state)
+static int apple_atomic_check_async_flip(struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *new_crtc_state;
 	struct drm_crtc *crtc;
@@ -1512,7 +1515,7 @@ static int apple_atomic_check(struct drm_device *dev,
 	if (ret)
 		return ret;
 
-	ret = apple_atomic_check_async_flip(dev, state);
+	ret = apple_atomic_check_async_flip(state);
 	if (ret)
 		return ret;
 
