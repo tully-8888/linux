@@ -37,6 +37,7 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
+#include "connector.h"
 #include "dcp-edr.h"
 #include "dcp-link.h"
 #include "dcp.h"
@@ -2784,6 +2785,127 @@ static const struct drm_framebuffer_funcs v27_multi_surface_fb_funcs = {
 	.destroy = v27_multi_surface_fb_destroy,
 };
 
+/*
+ * The primaries a panel surface goes out tagged with.  Colorspace names those
+ * of RGB on a panel that takes wide SDR; without either, RGB is sRGB's.
+ */
+static const struct v27_panel_tag {
+	const char *name;
+	bool wide_sdr;
+	u32 format;
+	enum drm_colorspace asked;
+	u32 colorspace;
+} v27_panel_tags[] = {
+	{ "wide, default", true, DRM_FORMAT_XRGB8888,
+	  DRM_MODE_COLORIMETRY_DEFAULT, DCP_COLORSPACE_BT709 },
+	{ "wide, BT.2020", true, DRM_FORMAT_XRGB2101010,
+	  DRM_MODE_COLORIMETRY_BT2020_RGB, DCP_COLORSPACE_BT2020 },
+	{ "wide, Display P3", true, DRM_FORMAT_XRGB2101010,
+	  DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65, DCP_COLORSPACE_P3_D65 },
+	{ "wide, video", true, DRM_FORMAT_NV12,
+	  DRM_MODE_COLORIMETRY_BT2020_RGB, DCP_COLORSPACE_BT601 },
+	{ "sRGB only, BT.2020", false, DRM_FORMAT_XRGB2101010,
+	  DRM_MODE_COLORIMETRY_BT2020_RGB, DCP_COLORSPACE_BT709 },
+};
+
+KUNIT_ARRAY_PARAM_DESC(v27_panel_tag, v27_panel_tags, name);
+
+static void v27_panel_surface_tag_test(struct kunit *test)
+{
+	const struct v27_panel_tag *tag = test->param_value;
+	const struct dcp_surface *sent;
+	struct iomfb_atomic_input *in;
+	struct drm_framebuffer *fb;
+	struct v27_idle_test *t;
+	struct apple_dcp *dcp;
+
+	/* As in v27_multi_surface_idle_blm_disarm_test(): freed after the DCP. */
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+	in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+
+	t = v27_idle_test_init(test, false);
+	dcp = &t->dcp;
+	dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp->panel.wide_sdr = tag->wide_sdr;
+	dcp->test_send = v27_idle_test_send_no_ack;
+
+	fb->funcs = &v27_multi_surface_fb_funcs;
+	kref_init(&fb->base.refcount);
+	fb->format = drm_format_info(tag->format);
+	KUNIT_ASSERT_NOT_NULL(test, fb->format);
+
+	in->slots = BIT(0);
+	in->shown = BIT(0);
+	in->fb[0] = fb;
+	in->surf[0] = v27_test_surf;
+	/* As apple_surface_describe_layout() tags them. */
+	in->surf[0].colorspace = fb->format->is_yuv ? DCP_COLORSPACE_BT601 :
+						      DCP_COLORSPACE_P3_D65;
+	in->surf[0].xfer_func = DCP_XFER_FUNC_SRGB;
+	in->src_rect[0] = v27_test_rect;
+	in->dst_rect[0] = v27_test_rect;
+	in->iova[0] = 0x100000;
+	in->enable = true;
+	in->active = true;
+	in->planes_changed = true;
+	in->colorspace = tag->asked;
+
+	mutex_lock(&dcp->iomfb.lock);
+	WRITE_ONCE(dcp->iomfb.owner, current);
+	iomfb_flush_input_v27(dcp, in);
+	WRITE_ONCE(dcp->iomfb.owner, NULL);
+	mutex_unlock(&dcp->iomfb.lock);
+
+	sent = &dcp->swap.h17p.surf[0].base;
+	KUNIT_ASSERT_FALSE(test, dcp->swap.h17p.surf_null[0]);
+	KUNIT_EXPECT_EQ(test, sent->colorspace, tag->colorspace);
+	/* Only the primaries are asked for: SDR stays SDR. */
+	KUNIT_EXPECT_EQ(test, sent->xfer_func, DCP_XFER_FUNC_SRGB);
+}
+
+/* Which panels take wide SDR, and that asking for it needs no mode set. */
+static void v27_panel_wide_sdr_gate_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	pdev = kunit_platform_device_alloc(test, "dcp-v27-wide-sdr", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	platform_set_drvdata(pdev, dcp);
+	dcp->dev = &pdev->dev;
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel.width_mm = 300;
+
+	/* The machine does not name the panel's primaries, or names sRGB's. */
+	KUNIT_EXPECT_FALSE(test, dcp_panel_wide_sdr(pdev));
+	dcp->panel.gamut = DCP_PANEL_GAMUT_SRGB;
+	KUNIT_EXPECT_FALSE(test, dcp_panel_wide_sdr(pdev));
+	KUNIT_EXPECT_FALSE(test, dcp_edr_live(pdev, HDMI_EOTF_TRADITIONAL_GAMMA_SDR));
+
+	dcp->panel.gamut = DCP_PANEL_GAMUT_DISPLAY_P3;
+	KUNIT_EXPECT_TRUE(test, dcp_panel_wide_sdr(pdev));
+	KUNIT_EXPECT_TRUE(test, dcp->panel.wide_sdr);
+	KUNIT_EXPECT_TRUE(test, dcp_edr_live(pdev, HDMI_EOTF_TRADITIONAL_GAMMA_SDR));
+	/* No known peak: PQ still goes through the mode set's check. */
+	KUNIT_EXPECT_FALSE(test, dcp_edr_live(pdev, HDMI_EOTF_SMPTE_ST2084));
+
+	/* Older firmware shows P3 surfaces as they are. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_panel_wide_sdr(pdev));
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+
+	/* An external display's colour goes by its EDID. */
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_panel_wide_sdr(pdev));
+	KUNIT_EXPECT_FALSE(test, dcp->panel.wide_sdr);
+}
+
 static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 {
 	struct v27_idle_test *t;
@@ -3533,6 +3655,111 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 }
 
 /*
+ * What the check of a mode set on @connector with @asked says, and the
+ * Colorspace its frame then carries.  Without @connector the commit leaves it
+ * out.  @keep as in v27_overlay_try().
+ */
+static int v27_colorspace_try(struct v27_overlay_test *t, struct drm_connector *connector,
+			      enum drm_colorspace asked, bool keep,
+			      struct iomfb_atomic_input *in)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(t->pdev);
+	struct drm_connector_state *conn_state;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	int ret;
+
+	drm_modeset_acquire_init(&ctx, 0);
+	state = drm_atomic_commit_alloc(&t->drm);
+	if (!state) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	state->acquire_ctx = &ctx;
+retry:
+	crtc_state = drm_atomic_get_crtc_state(state, t->crtc);
+	ret = PTR_ERR_OR_ZERO(crtc_state);
+	if (!ret)
+		ret = drm_atomic_set_mode_for_crtc(crtc_state, t->mode);
+	if (!ret)
+		crtc_state->mode_changed = true;
+	if (!ret && connector) {
+		conn_state = drm_atomic_get_connector_state(state, connector);
+		ret = PTR_ERR_OR_ZERO(conn_state);
+		if (!ret)
+			ret = drm_atomic_set_crtc_for_connector(conn_state, t->crtc);
+		if (!ret)
+			conn_state->colorspace = asked;
+	}
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	if (!ret)
+		ret = dcp_crtc_check_hdr(dcp, t->crtc, state);
+	if (!ret)
+		ret = iomfb_atomic_input_get(dcp, in, t->crtc, state);
+	if (!ret)
+		iomfb_atomic_input_put(in);
+	if (!ret && keep)
+		ret = drm_atomic_helper_swap_state(state, false);
+	drm_atomic_commit_put(state);
+out:
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	return ret;
+}
+
+/*
+ * Colorspace on a panel that takes wide SDR is for the surfaces.  The link
+ * keeps its SDR signal, so the timing needs no colour element for it, and a
+ * frame that leaves the connector out keeps the primaries asked for last.
+ */
+static void v27_panel_colorspace_commit_test(struct kunit *test)
+{
+	struct v27_overlay_test *t = v27_overlay_init(test);
+	struct apple_connector *connector;
+	struct iomfb_atomic_input *in;
+	struct apple_dcp *dcp;
+
+	in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
+	dcp->dev = &t->pdev->dev;
+	dcp->iomfb_template_pq = true;	/* as iomfb_template_start() leaves it */
+	mutex_init(&dcp->modes_lock);
+	platform_set_drvdata(t->pdev, dcp);
+	connector = drmm_kzalloc(&t->drm, sizeof(*connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+	KUNIT_ASSERT_EQ(test, drmm_connector_init(&t->drm, &connector->base,
+						  &v27_dirtyfb_connector_funcs,
+						  DRM_MODE_CONNECTOR_eDP, NULL), 0);
+	drm_atomic_helper_connector_reset(&connector->base);
+	KUNIT_ASSERT_NOT_NULL(test, connector->base.state);
+	dcp->connector = connector;
+
+	/* On another panel it asks for a link the timing does not list. */
+	KUNIT_EXPECT_EQ(test, v27_colorspace_try(t, &connector->base,
+						 DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65,
+						 false, in), -EINVAL);
+
+	dcp->panel.wide_sdr = true;
+	KUNIT_EXPECT_EQ(test, v27_colorspace_try(t, &connector->base,
+						 DRM_MODE_COLORIMETRY_BT2020_RGB,
+						 false, in), 0);
+	KUNIT_EXPECT_EQ(test, in->colorspace, DRM_MODE_COLORIMETRY_BT2020_RGB);
+	KUNIT_EXPECT_EQ(test, v27_colorspace_try(t, &connector->base,
+						 DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65,
+						 true, in), 0);
+	in->colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	KUNIT_EXPECT_EQ(test, v27_colorspace_try(t, NULL, DRM_MODE_COLORIMETRY_DEFAULT,
+						 false, in), 0);
+	KUNIT_EXPECT_EQ(test, in->colorspace, DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65);
+}
+
+/*
  * Firmware 27's default-framebuffer registration call stores a 1-byte boolean
  * in byte 0 of its 4-byte reply and leaves bytes 1..3 untouched.
  */
@@ -3611,6 +3838,9 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
 	KUNIT_CASE(v27_apply_backlight_test),
+	KUNIT_CASE_PARAM(v27_panel_surface_tag_test, v27_panel_tag_gen_params),
+	KUNIT_CASE(v27_panel_wide_sdr_gate_test),
+	KUNIT_CASE(v27_panel_colorspace_commit_test),
 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
 	KUNIT_CASE(v27_prc_cal_parse_test),

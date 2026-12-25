@@ -348,7 +348,10 @@ static int of_property_read_string(const struct device_node *np,
     return 0;
 }
 '''
+    unit += block(iomfb_v27, 'enum dcp_v27_screen_space {') + ';\n'
     unit += block(iomfb_v27, 'static u32 dcp_v27_ideal_screen_space(') + '\n'
+    unit += block(iomfb_v27, 'static u32 dcp_v27_panel_screen_space(') + '\n'
+    unit += block(iomfb_v27, 'bool iomfb_v27_panel_is_p3(') + '\n'
     unit += block(iomfb_v27, 'static bool trampoline_ideal_screen_space_v27(') + '\n'
     unit += 'static const u8 p3_adt[] = {%s};\n' % ','.join(map(str, p3_adt))
     unit += 'static const u8 srgb_adt[] = {%s};\n' % ','.join(map(str, srgb_adt))
@@ -363,6 +366,8 @@ static u32 query_space(const char *dt_gamut, int dt_err,
     __le32 out = 0xffffffffU;
 
     assert(trampoline_ideal_screen_space_v27(&dcp, 0, &out, NULL));
+    /* The driver's own answer is the one the firmware got. */
+    assert(iomfb_v27_panel_is_p3(&dcp) == (out == 2));
     return (u32)out;
 }
 

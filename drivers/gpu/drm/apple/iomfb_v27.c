@@ -864,32 +864,48 @@ static bool trampoline_buffer_lifecycle_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
+enum dcp_v27_screen_space {
+	DCP_V27_SCREEN_SPACE_SRGB = 1,
+	DCP_V27_SCREEN_SPACE_P3 = 2,
+	DCP_V27_SCREEN_SPACE_ADOBE_RGB = 3,
+};
+
 static u32 dcp_v27_ideal_screen_space(const char *dt_gamut,
 				      enum dcp_panel_gamut adt_gamut)
 {
 	if (dt_gamut) {
 		if (!strcmp(dt_gamut, "P3"))
-			return 2;
+			return DCP_V27_SCREEN_SPACE_P3;
 		if (!strcmp(dt_gamut, "AdobeRGB"))
-			return 3;
-		return 1;
+			return DCP_V27_SCREEN_SPACE_ADOBE_RGB;
+		return DCP_V27_SCREEN_SPACE_SRGB;
 	}
 	if (adt_gamut == DCP_PANEL_GAMUT_DISPLAY_P3)
-		return 2;
-	return 1;
+		return DCP_V27_SCREEN_SPACE_P3;
+	return DCP_V27_SCREEN_SPACE_SRGB;
+}
+
+/* The device tree's answer, else the ADT's. */
+static u32 dcp_v27_panel_screen_space(struct apple_dcp *dcp)
+{
+	const char *gamut = NULL;
+
+	if (of_property_read_string(dcp->dev->of_node,
+				    "apple,artwork-display-gamut", &gamut))
+		gamut = NULL;
+	return dcp_v27_ideal_screen_space(gamut, dcp->panel.gamut);
+}
+
+/* Whether the firmware is told that it drives a Display P3 panel. */
+bool iomfb_v27_panel_is_p3(struct apple_dcp *dcp)
+{
+	return dcp_v27_panel_screen_space(dcp) == DCP_V27_SCREEN_SPACE_P3;
 }
 
 static bool trampoline_ideal_screen_space_v27(struct apple_dcp *dcp, int tag,
 					      void *out, void *in)
 {
-	const char *gamut = NULL;
-	u32 space;
-
-	if (of_property_read_string(dcp->dev->of_node,
-				    "apple,artwork-display-gamut", &gamut))
-		gamut = NULL;
-	space = dcp_v27_ideal_screen_space(gamut, dcp->panel.gamut);
-	*(__le32 *)out = cpu_to_le32(space);
+	*(__le32 *)out = cpu_to_le32(dcp_v27_panel_screen_space(dcp));
 	return true;
 }
 

@@ -6081,11 +6081,17 @@ bool dcp_hdr_metadata_live(struct platform_device *pdev)
  * a firmware 13.5, desktop 26.x, or firmware 27 panel keeps its SDR link
  * either way, and PQ changes how the swaps tag their surfaces and the EDR
  * values they carry (plus the v13.5 ColorManager block sync).  macOS turns
- * EDR on and off on a live panel too.
+ * EDR on and off on a live panel too.  The same goes for the SDR primaries of
+ * a wide panel (dcp_panel_wide_sdr()): Colorspace changes nothing but the tags.
  */
-bool dcp_edr_live(struct platform_device *pdev)
+bool dcp_edr_live(struct platform_device *pdev, u8 eotf)
 {
-	return dcp_panel_edr_supported(platform_get_drvdata(pdev));
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR && dcp->panel.wide_sdr)
+		return true;
+	return (eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
+		eotf == HDMI_EOTF_SMPTE_ST2084) && dcp_panel_edr_supported(dcp);
 }
 
 #define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
@@ -7181,7 +7187,9 @@ static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 
 	*req = (struct dcp_color_request) {
 		.eotf = dcp_crtc_eotf(dcp, crtc, commit),
-		.colorspace = conn_state ? conn_state->colorspace :
+		/* A wide panel's Colorspace is for the surfaces, not the link. */
+		.colorspace = conn_state && !dcp->panel.wide_sdr ?
+					   conn_state->colorspace :
 					   DRM_MODE_COLORIMETRY_DEFAULT,
 		.color_format = conn_state ? conn_state->color_format :
 					     DRM_CONNECTOR_COLOR_FORMAT_AUTO,
@@ -8238,9 +8246,12 @@ static bool iomfb_cursor_detached_h17p(struct drm_crtc *crtc, struct drm_plane *
  * iomfb_atomic_input_put() drops them. A detached cursor's owed hide counts
  * as a plane change and sends its null slot.
  */
-int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+int iomfb_atomic_input_get(struct apple_dcp *dcp,
+			   struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 			   struct drm_atomic_commit *commit)
 {
+	const struct drm_connector_state *conn_state =
+		dcp->panel.wide_sdr ? dcp_crtc_connector_state(dcp, crtc, commit) : NULL;
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 	struct drm_plane_state *old_state, *new_state, *primary;
 	struct drm_framebuffer *fb;
@@ -8282,6 +8293,8 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
 	in->primary_only = crtc->primary &&
 			   !(crtc_state->plane_mask & ~drm_plane_mask(crtc->primary));
+	in->colorspace = conn_state ? conn_state->colorspace :
+				      DRM_MODE_COLORIMETRY_DEFAULT;
 
 	drm_mode_copy(&in->mode, &crtc_state->mode);
 	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));
@@ -10210,7 +10223,7 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
 	atomic->dcp = dcp;
 	atomic->cursor_seq = cursor_seq;
 	atomic->cursor_off = cursor_off;
-	if (iomfb_atomic_input_get(&atomic->input, crtc, state)) {
+	if (iomfb_atomic_input_get(dcp, &atomic->input, crtc, state)) {
 		kfree(atomic);
 		goto failed;
 	}

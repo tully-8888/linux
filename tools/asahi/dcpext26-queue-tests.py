@@ -118,7 +118,8 @@ static bool iomfb_pace_hold(struct apple_dcp *d,struct iomfb_transaction *t){ret
 struct iomfb_atomic_input {unsigned slots,shown;struct drm_framebuffer *fb[SWAP_SURFACES];bool primary_shown;};
 static void iomfb_atomic_input_put(struct iomfb_atomic_input *in)
 {for(int i=0;i<SWAP_SURFACES;i++){if(in->fb[i])drm_framebuffer_put(in->fb[i]);in->fb[i]=NULL;}}
-static int iomfb_atomic_input_get(struct iomfb_atomic_input *in,struct drm_crtc *c,struct drm_atomic_commit *s)
+static int iomfb_atomic_input_get(struct apple_dcp *d,struct iomfb_atomic_input *in,
+                                 struct drm_crtc *c,struct drm_atomic_commit *s)
 {
  memset(in,0,sizeof(*in));
  for(int i=0;i<s->count;i++){

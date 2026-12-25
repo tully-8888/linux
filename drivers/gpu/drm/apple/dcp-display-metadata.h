@@ -18,6 +18,8 @@ struct dcp_display_metadata {
 	/* Optional HDR capability: false and zero when not reported */
 	bool pq, static_metadata_type1, bt2020_rgb;
 	u32 max_luminance, max_fall, min_luminance; /* 16.16 cd/m2 */
+	/* The driver's own panel takes P3 RGB as well (dcp_panel_wide_sdr()) */
+	bool p3_rgb;
 	/* DCP_METADATA_DEFAULT_*: what the sink left out, so the EDID leaves undefined */
 	u32 defaults;
 	/* A swap-paced panel's lowest rate (dcp_refresh_swap_paced()); 0 if none */

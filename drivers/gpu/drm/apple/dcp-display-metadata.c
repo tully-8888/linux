@@ -367,10 +367,9 @@ static u8 dcp_metadata_luminance_code(u32 luminance)
 }
 
 /*
- * A CTA-861 extension carrying what an HDR compositor looks for: the
- * colorimetry and HDR static metadata data blocks.  It describes only what
- * the driver can output, an SDR or a PQ BT.2020 signal, and the sink's
- * own luminance range.
+ * A CTA-861 extension carrying what an HDR or wide-gamut compositor looks for:
+ * the colorimetry and HDR static metadata data blocks.  It describes only what
+ * the driver can output, including the sink's luminance range for PQ.
  */
 static void dcp_metadata_cta(u8 *cta, const struct dcp_display_metadata *metadata)
 {
@@ -379,12 +378,14 @@ static void dcp_metadata_cta(u8 *cta, const struct dcp_display_metadata *metadat
 	memset(cta, 0, EDID_LENGTH);
 	cta[0] = 0x02;		/* CTA extension tag */
 	cta[1] = 0x03;		/* revision 3 */
-	if (metadata->bt2020_rgb) {
+	if (metadata->bt2020_rgb || metadata->p3_rgb) {
 		*db++ = 7 << 5 | 3;	/* extended tag, three bytes */
 		*db++ = 0x05;		/* colorimetry data block */
-		*db++ = 0x80;		/* BT.2020 RGB */
-		*db++ = 0;
+		*db++ = metadata->bt2020_rgb ? 0x80 : 0;	/* BT.2020 RGB */
+		*db++ = metadata->p3_rgb ? 0x80 : 0;		/* SMPTE ST 2113 (P3) RGB */
 	}
+	if (!metadata->pq)
+		goto out;
 	*db++ = 7 << 5 | (metadata->max_luminance ? 6 : 3);
 	*db++ = 0x06;			/* HDR static metadata data block */
 	*db++ = 0x05;		/* traditional SDR and SMPTE ST 2084 */
@@ -402,13 +403,14 @@ static void dcp_metadata_cta(u8 *cta, const struct dcp_display_metadata *metadat
 			code++;
 		*db++ = min(code, 255UL);
 	}
+out:
 	cta[2] = db - cta;	/* no detailed timings follow */
 	for (unsigned int i = 0; i < EDID_LENGTH - 1; i++)
 		checksum += cta[i];
 	cta[EDID_LENGTH - 1] = -checksum;
 }
 
-/* A base block, followed by the HDR capability when the firmware reports PQ. */
+/* A base block, followed by the colour capability of a PQ or P3 display. */
 static const struct drm_edid *dcp_metadata_edid_alloc(const struct edid *base,
 						      const struct dcp_display_metadata *metadata)
 {
@@ -419,7 +421,7 @@ static const struct drm_edid *dcp_metadata_edid_alloc(const struct edid *base,
 	const struct drm_edid *edid;
 	size_t size = sizeof(block.base);
 
-	if (metadata->pq) {
+	if (metadata->pq || metadata->p3_rgb) {
 		block.base.extensions = 1;
 		block.base.checksum -= 1;
 		dcp_metadata_cta(block.cta, metadata);

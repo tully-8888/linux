@@ -2538,15 +2538,14 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	/*
 	 * A panel that shows PQ as EDR keeps its SDR link: SDR and PQ switch
 	 * with the next swap, so a compositor turning HDR on at startup does
-	 * not blank it.  Pull affected planes in when EOTF or colorspace
+	 * not blank it.  So do the SDR colour spaces of a panel that takes
+	 * wide SDR.  Pull affected planes in when EOTF or colorspace
 	 * changes on an active CRTC so a connector-only commit re-tags the
 	 * standing surfaces and starts or winds down EDR headroom immediately.
 	 * Other EOTFs still go through the mode set's check.
 	 */
 	if (old->crtc == new->crtc && to_apple_connector(conn)->dcp &&
-	    dcp_edr_live(to_apple_connector(conn)->dcp) &&
-	    (apple_connector_eotf(new) == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
-	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084)) {
+	    dcp_edr_live(to_apple_connector(conn)->dcp, apple_connector_eotf(new))) {
 		if (crtc_state->enable && crtc_state->active &&
 		    (apple_connector_eotf(old) != apple_connector_eotf(new) ||
 		     old->colorspace != new->colorspace)) {
@@ -2653,12 +2652,15 @@ static int apple_connector_attach_pq_reference(struct drm_connector *connector)
  * against the active timing's catalogue.  An internal panel with EDR
  * headroom (dcp_panel_edr()) exposes Colorspace (BT2020_RGB),
  * HDR_OUTPUT_METADATA and PQ_REFERENCE_LUMINANCE; an SDR panel offers no
- * HDR at all.
+ * HDR at all.  A panel that takes wide SDR (dcp_panel_wide_sdr()) exposes
+ * Colorspace, with DCI-P3_RGB_D65 too, whether or not it offers HDR.
  */
-static int apple_connector_attach_hdr(struct drm_connector *connector,
-				      bool panel_edr, bool ext_color_props)
+VISIBLE_IF_KUNIT int apple_connector_attach_hdr(struct drm_connector *connector,
+						bool panel_edr, bool panel_wide,
+						bool ext_color_props)
 {
-	static const u32 panel_colorspaces = BIT(DRM_MODE_COLORIMETRY_BT2020_RGB);
+	const u32 panel_colorspaces = BIT(DRM_MODE_COLORIMETRY_BT2020_RGB) |
+		(panel_wide ? BIT(DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65) : 0);
 	static const u32 hdmi_colorspaces =
 		BIT(DRM_MODE_COLORIMETRY_SMPTE_170M_YCC) |
 		BIT(DRM_MODE_COLORIMETRY_BT709_YCC) |
@@ -2695,7 +2697,7 @@ static int apple_connector_attach_hdr(struct drm_connector *connector,
 
 	switch (connector->connector_type) {
 	case DRM_MODE_CONNECTOR_eDP:
-		if (!panel_edr)
+		if (!panel_edr && !panel_wide)
 			return 0;
 		ret = drm_mode_create_dp_colorspace_property(connector, panel_colorspaces);
 		break;
@@ -2715,6 +2717,8 @@ static int apple_connector_attach_hdr(struct drm_connector *connector,
 	ret = drm_connector_attach_colorspace_property(connector);
 	if (ret)
 		return ret;
+	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP && !panel_edr)
+		return 0;
 	drm_connector_attach_hdr_output_metadata_property(connector);
 	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP)
 		return apple_connector_attach_pq_reference(connector);
@@ -2864,6 +2868,7 @@ static int apple_connector_create(struct drm_device *drm,
 	/* As apple_typec_port_rgb8_only(): no output contract on an RGB8 pipe. */
 	if (!dcp_v14_7_is_external(dcp)) {
 		ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
+						 dcp_panel_wide_sdr(dcp),
 						 dcp_ext_color_props_supported(dcp));
 		if (ret)
 			goto err_cleanup;
@@ -3328,7 +3333,7 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 									port_idx);
 
 			ret = apple_connector_attach_hdr(&connector->base, false,
-							 color_props);
+							 false, color_props);
 			if (ret)
 				return ret;
 		}

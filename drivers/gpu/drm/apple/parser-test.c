@@ -2950,6 +2950,56 @@ static void parser_panel_edid_hdr_offer(struct kunit *test)
 	drm_edid_free(edid);
 }
 
+/*
+ * A panel that takes wide SDR says which primaries its connector accepts, with
+ * or without HDR (dcp_panel_wide_sdr()).
+ */
+static void parser_panel_edid_wide_sdr(struct kunit *test)
+{
+	static const u8 colorimetry[] = { 7 << 5 | 3, 0x05, 0x80, 0x80 };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_panel_identity *id = kunit_kzalloc(test, sizeof(*id), GFP_KERNEL);
+	const struct drm_edid *edid;
+	const u8 *cta;
+	u64 generation;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, id);
+	spin_lock_init(&dcp->metadata.lock);
+	strscpy(id->adt.manufacturer, "APP");
+	strscpy(id->adt.name, "Apple Panel");
+	dcp->panel_identity = id;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel.width_mm = 345;
+	dcp->panel.height_mm = 216;
+	dcp->panel.color_target = dcp_color_space_lookup("display-p3");
+	dcp->panel.peak_nits = 1600;
+	dcp->panel.wide_sdr = true;
+
+	edid = dcp_panel_edid_snapshot(dcp, &panel_test_mode, 1, &generation);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	KUNIT_ASSERT_TRUE(test, drm_edid_valid(edid));
+	cta = (const u8 *)drm_edid_raw(edid);
+	/* A wide gamut alone gives no information about bit depth. */
+	KUNIT_EXPECT_EQ(test, cta[20], DRM_EDID_INPUT_DIGITAL);
+	KUNIT_ASSERT_EQ(test, cta[126], 1);
+	cta += EDID_LENGTH;
+	KUNIT_EXPECT_MEMEQ(test, &cta[4], colorimetry, sizeof(colorimetry));
+	/* No data block follows, so no PQ. */
+	KUNIT_EXPECT_EQ(test, cta[2], 4 + sizeof(colorimetry));
+	drm_edid_free(edid);
+
+	dcp->panel.hdr_offered = true;
+	edid = dcp_panel_edid_snapshot(dcp, &panel_test_mode, 1, &generation);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	KUNIT_ASSERT_TRUE(test, drm_edid_valid(edid));
+	cta = (const u8 *)drm_edid_raw(edid) + EDID_LENGTH;
+	KUNIT_EXPECT_MEMEQ(test, &cta[4], colorimetry, sizeof(colorimetry));
+	KUNIT_EXPECT_EQ(test, cta[9], 0x06);	/* HDR static metadata */
+	KUNIT_EXPECT_EQ(test, cta[10], 0x05);
+	drm_edid_free(edid);
+}
+
 static void blob_timing_dimension(struct parser_blob *blob, const char *key,
 				  s64 active, s64 total, s64 porch, s64 sync, s64 rate)
 {
@@ -3913,6 +3963,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_j604_m4_edid),
 	KUNIT_CASE(parser_panel_identity_absent),
 	KUNIT_CASE(parser_panel_edid_hdr_offer),
+	KUNIT_CASE(parser_panel_edid_wide_sdr),
 	KUNIT_CASE(parser_adt_long_serial),
 	KUNIT_CASE(parser_adt_bounds),
 	KUNIT_CASE(parser_identity_bounds),

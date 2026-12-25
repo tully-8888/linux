@@ -161,6 +161,7 @@ void iomfb_flush_v27(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		     struct drm_atomic_commit *commit);
 struct iomfb_atomic_input;
 void iomfb_flush_input_v27(struct apple_dcp *dcp, const struct iomfb_atomic_input *in);
+bool iomfb_v27_panel_is_p3(struct apple_dcp *dcp);
 void iomfb_start_v27(struct apple_dcp *dcp);
 void iomfb_shutdown_v27(struct apple_dcp *dcp);
 void iomfb_poweron_v27(struct apple_dcp *dcp);

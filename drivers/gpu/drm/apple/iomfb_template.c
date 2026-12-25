@@ -5768,7 +5768,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * values.  An EDR panel takes PQ and maps it into its headroom.
 		 * Wide-gamut SDR outputs tag RGB surfaces with their target
 		 * primaries so DCP passes them through without sRGB gamut
-		 * remapping.
+		 * remapping.  A wide panel's are tagged with the primaries
+		 * Colorspace names, which DCP maps to the panel's.
 		 */
 		if (!fb->format->is_yuv) {
 			if (dcp->output_pq || dcp->output_edr) {
@@ -5789,6 +5790,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 				   dcp->active_color.eotf == DCP_EOTF_BT_2100) {
 				req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
 				req->surf[l].base.xfer_func = DCP_XFER_FUNC_HLG;
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+			} else if (dcp->panel.wide_sdr) {
+				if (in->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)
+					req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
+				else if (in->colorspace == DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65)
+					req->surf[l].base.colorspace = DCP_COLORSPACE_P3_D65;
+#endif
 			} else if (!dcp_has_panel(dcp) &&
 				   dcp->active_color.score >= 0) {
 				switch (dcp->active_color.colorimetry) {
@@ -6066,7 +6074,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc,
 {
 	struct iomfb_atomic_input *in = &dcp->iomfb.flush_input;
 
-	if (iomfb_atomic_input_get(in, crtc, commit)) {
+	if (iomfb_atomic_input_get(dcp, in, crtc, commit)) {
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}

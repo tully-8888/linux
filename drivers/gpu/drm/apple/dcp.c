@@ -2083,6 +2083,10 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 		metadata.max_fall = metadata.max_luminance;
 		metadata.min_luminance = 0;
 	}
+	if (dcp->panel.wide_sdr) {
+		metadata.bt2020_rgb = true;
+		metadata.p3_rgb = true;
+	}
 	/* Its range reaches the lowest rate the panel paces. */
 	metadata.vrr_min_hz = dcp_panel_paced_min(dcp, modes, count);
 	/* The caller supplies the same retained catalog it is publishing. */
@@ -6203,6 +6207,23 @@ bool dcp_panel_edr(struct platform_device *pdev)
 			 panel_hdr ? "not checked on this Mac and firmware yet" :
 				     "panel_hdr=0");
 	return offer;
+}
+
+/*
+ * Whether @pdev's internal panel takes SDR drawn in wider primaries than
+ * sRGB's, which user space names with Colorspace.  The machine has to name a
+ * Display P3 panel, and the firmware has to map each surface from the primaries
+ * it is tagged with to the panel's.  Firmware 27 does; older firmware shows a
+ * P3 surface as it is (dcp_panel_sdr_colorspace()).  The panel's EDID follows
+ * the answer (dcp_panel_edid_snapshot()).
+ */
+bool dcp_panel_wide_sdr(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	dcp->panel.wide_sdr = dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+			      dcp_has_panel(dcp) && iomfb_v27_panel_is_p3(dcp);
+	return dcp->panel.wide_sdr;
 }
 
 /* External connectors driven by iomfb_template support full colour selection. */

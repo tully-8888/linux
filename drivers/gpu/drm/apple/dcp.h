@@ -121,6 +121,7 @@ bool dcp_v14_7_is_external(struct platform_device *pdev);
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
 bool dcp_caches_scanout(struct platform_device *pdev);
 bool dcp_panel_edr(struct platform_device *pdev);
+bool dcp_panel_wide_sdr(struct platform_device *pdev);
 bool dcp_ext_color_props_supported(struct platform_device *pdev);
 bool dcp_pdev_scaling_supported(struct platform_device *pdev);
 unsigned int dcp_gamma_lut_size(struct platform_device *pdev);
@@ -156,7 +157,7 @@ void dcp_release_scanouts(struct drm_atomic_commit *commit);
 bool dcp_boot_surface_pending(struct platform_device *pdev);
 bool dcp_cursor_resync(struct platform_device *pdev);
 bool dcp_hdr_metadata_live(struct platform_device *pdev);
-bool dcp_edr_live(struct platform_device *pdev);
+bool dcp_edr_live(struct platform_device *pdev, u8 eotf);
 void dcp_retain_framebuffer(struct platform_device *pdev,
 			    struct dcp_fb_reference *entry);
 void dcp_arm_retained_framebuffers(struct apple_dcp *dcp, u32 swap_id);
@@ -335,10 +336,13 @@ void iomfb_ioreport_show(struct seq_file *m,
 			 const struct dcp_m4_ioreport_sample *sample);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct drm_connector;
 struct drm_device;
 struct drm_mode_create_dumb;
 int apple_drm_size_dumb(struct drm_device *drm,
 			struct drm_mode_create_dumb *args);
+int apple_connector_attach_hdr(struct drm_connector *connector, bool panel_edr,
+			       bool panel_wide, bool ext_color_props);
 #endif
 
 #endif

@@ -620,7 +620,12 @@ def panel_identity(root, output=None):
 struct apple_dcp {
     int fw_compat;bool has_panel;struct {bool lock;} metadata;
     struct dcp_panel_identity *panel_identity;
-    struct {u32 width_mm,height_mm,full_height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
+    struct {
+        u32 width_mm,height_mm,full_height_mm,adj_height_mm,peak_nits;
+        bool hdr_offered,wide_sdr;
+        const struct dcp_color_space *color_target;
+    } panel;
+    void *connector;
 };
 static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
@@ -645,8 +650,16 @@ int main(int argc, char **argv)
     modes[0].vrr=true;modes[0].min_vrr=24U<<16;modes[0].max_vrr=120U<<16;
     u64 generation=99;
     desktop.adt=(struct dcp_display_metadata){.manufacturer="APP",.product=0x616};
-    /* A peak above the SDR range adds the HDR block: 1600 cd/m2 is code 160. */
+    /* Wide SDR alone adds colorimetry but no HDR block, even with a peak. */
     d.panel.peak_nits=1600;
+    d.panel.wide_sdr=true;
+    const struct drm_edid *wide=dcp_panel_edid_snapshot(&d,modes,3,&generation);
+    assert(!IS_ERR(wide) && drm_edid_valid(wide) && wide->size==256);
+    assert(!memcmp(wide->cta,"\x02\x03\x08\x00\xe3\x05\x80\x80",8));
+    drm_edid_free(wide);
+    /* With HDR offered, 1600 cd/m2 is code 160. */
+    d.panel.wide_sdr=false;
+    d.panel.hdr_offered=true;
     const struct drm_edid *hdr=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(hdr) && drm_edid_valid(hdr) && hdr->size==256);
     assert(!memcmp(hdr->cta,"\x02\x03\x0f\x00\xe3\x05\x80\x00\xe6\x06\x05\x01\xa0\xa0\x00",15));

@@ -120,6 +120,8 @@ struct iomfb_atomic_input {
 	bool primary_shown;
 	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
 	bool primary_only;
+	/* The connector's Colorspace: the primaries RGB is drawn in */
+	enum drm_colorspace colorspace;
 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
 	struct drm_display_mode mode;
 	struct drm_display_mode phys_mode;
@@ -387,6 +389,8 @@ struct dcp_panel {
 	enum dcp_panel_gamut gamut;
 	/// the panel's connector offers HDR (dcp_panel_edr())
 	bool hdr_offered;
+	/// it also takes SDR drawn in wider primaries (dcp_panel_wide_sdr())
+	bool wide_sdr;
 };
 
 /*
@@ -2412,7 +2416,8 @@ bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
 bool iomfb_uses_queue(struct apple_dcp *dcp);
 bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff);
 void iomfb_present_begun_h17p(struct apple_dcp *dcp, u64 attachment);
-int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+int iomfb_atomic_input_get(struct apple_dcp *dcp,
+			   struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 			   struct drm_atomic_commit *commit);
 void iomfb_atomic_input_put(struct iomfb_atomic_input *in);
 bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp);
