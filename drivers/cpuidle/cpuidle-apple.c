@@ -5,14 +5,25 @@
  * CPU idle support for Apple SoCs
  */
 
+#include <linux/bitfield.h>
 #include <linux/init.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/kernel_stat.h>
+#include <linux/log2.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/mutex.h>
+#include <linux/percpu.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/sched/clock.h>
+#include <linux/sched/idle.h>
 #include <linux/smp.h>
 #include <linux/soc/apple/cpuidle.h>
+#include <linux/string.h>
+#include <asm/arch_timer.h>
+#include <asm/cmpxchg.h>
 #include <asm/cpuidle.h>
 
 enum idle_state {
@@ -79,6 +90,115 @@ static __cpuidle int apple_enter_wfi_rcu(struct cpuidle_device *dev,
 }
 
 /*
+ * From M4 on WFI power-gates the core, and waking it takes 2.4 to 3.5 us on
+ * T6050. Many idle periods end sooner than gating is worth, so the CPU first
+ * waits awake: for up to 100 us while its idle periods are shorter than that,
+ * and for less, down to not at all, while they are longer. The limit covers a
+ * read from the internal SSD.
+ */
+#define APPLE_WAIT_MIN_NS	(10 * NSEC_PER_USEC)
+#define APPLE_WAIT_MAX_NS	(100 * NSEC_PER_USEC)
+
+static DEFINE_PER_CPU(u64, apple_wait_ns);
+
+/*
+ * Timer events that end each WFE of such a wait, in the form CNTKCTL_EL1 takes
+ * them. The usual ones are 100 us apart, and WFET can lose registers from M4 on.
+ */
+#define APPLE_WFE_MAX_US	8
+
+static u32 apple_wfe_events __read_mostly;
+
+static void apple_init_wfe_events(void)
+{
+	u64 cycles = div_u64((u64)arch_timer_get_rate() * APPLE_WFE_MAX_US,
+			     USEC_PER_SEC);
+
+	/* Bit n of the counter rises once in 2^(n + 1) cycles. */
+	apple_wfe_events = ARCH_TIMER_VIRT_EVT_EN |
+			   FIELD_PREP(ARCH_TIMER_EVT_TRIGGER_MASK,
+				      clamp(ilog2(cycles) - 1, 0, 15));
+}
+
+/*
+ * Wait in WFE, with interrupts on, for up to @limit_ns. The core stays powered,
+ * and a CPU with work for this one sets TIF_NEED_RESCHED, which ends the WFE,
+ * instead of sending an interrupt.
+ *
+ * An interrupt ends the wait too, even one that leaves no work: it may have
+ * queued a timer, and only the idle loop reprograms the tick for that.
+ *
+ * Return: true if the CPU has to go back to the idle loop.
+ */
+static __cpuidle bool apple_wait_awake(u64 limit_ns)
+{
+	unsigned long *flags = &current_thread_info()->flags;
+	unsigned long irqs = raw_cpu_read(kstat.irqs_sum);
+	u64 start = local_clock_noinstr();
+	u32 cntkctl = arch_timer_get_cntkctl();
+	unsigned long val;
+
+	arch_timer_set_cntkctl((cntkctl & ~(ARCH_TIMER_EVT_TRIGGER_MASK |
+					    ARCH_TIMER_EVT_INTERVAL_SCALE)) |
+			       apple_wfe_events);
+
+	raw_local_irq_enable();
+	if (!current_set_polling_and_test()) {
+		while (raw_cpu_read(kstat.irqs_sum) == irqs &&
+		       local_clock_noinstr() - start < limit_ns) {
+			val = READ_ONCE(*flags);
+			if (val & _TIF_NEED_RESCHED)
+				break;
+			__cmpwait_relaxed(flags, val);
+		}
+	}
+	raw_local_irq_disable();
+
+	arch_timer_set_cntkctl(cntkctl);
+
+	/*
+	 * Whoever saw the polling flag has sent no interrupt, so look for work
+	 * again now that the flag is clear.
+	 */
+	return current_clr_polling_and_test() ||
+	       raw_cpu_read(kstat.irqs_sum) != irqs;
+}
+
+/* Wait awake and never power-gate the core. */
+static __cpuidle int apple_enter_wfe(struct cpuidle_device *dev,
+				     struct cpuidle_driver *drv, int index)
+{
+	dev->poll_time_limit = !apple_wait_awake(cpuidle_poll_time(drv, dev));
+	return index;
+}
+
+/*
+ * The wait before a WFI in a state with CPUIDLE_FLAG_RCU_IDLE.
+ *
+ * Return: true if the CPU has to go back to the idle loop instead of the WFI.
+ */
+static __cpuidle bool apple_wait_first(struct cpuidle_device *dev)
+{
+	u64 wait = raw_cpu_read(apple_wait_ns);
+	bool done;
+
+	if (dev->last_residency_ns < APPLE_WAIT_MAX_NS)
+		wait = clamp(2 * wait, APPLE_WAIT_MIN_NS, APPLE_WAIT_MAX_NS);
+	else
+		wait = wait > APPLE_WAIT_MIN_NS ? wait / 2 : 0;
+	raw_cpu_write(apple_wait_ns, wait);
+
+	if (!wait)
+		return false;
+
+	ct_cpuidle_enter();
+	done = apple_wait_awake(wait);
+	ct_cpuidle_exit();
+
+	return done;
+}
+
+/*
  * Cluster parking hooks, see <linux/soc/apple/cpuidle.h>. They belong to the
  * cpufreq driver, which may be a module. A CPU runs @enter, its WFI and @exit
  * with interrupts off from start to end, so a CPU that takes an interrupt is
@@ -88,12 +208,18 @@ static __cpuidle int apple_enter_wfi_rcu(struct cpuidle_device *dev,
 static const struct apple_cpuidle_park_ops *apple_park_ops;
 static DEFINE_MUTEX(apple_park_lock);
 
-/* WFI, calling the parking hooks around it. */
+/* WFI after a wait awake, calling the parking hooks around the WFI. */
 static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
 					  struct cpuidle_driver *drv, int index)
 {
 	const struct apple_cpuidle_park_ops *ops;
 	void *cookie = NULL;
+
+	/* The core was never gated, so count this as the state that waits. */
+	if (apple_wait_first(dev)) {
+		dev->poll_time_limit = false;
+		return STATE_WFI;
+	}
 
 	instrumentation_begin();
 	/* Pairs with the release in apple_cpuidle_set_park_ops(). */
@@ -256,22 +382,36 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 	/*
 	 * CPU PD writes CYC_OVRD, which only M1 to M3 let the OS write. From
 	 * M4 on it is locked and the write is undefined, and WFI already
-	 * power-gates an idle core, so both entries use WFI. Keep index 1:
-	 * the generic s2idle selector skips fallback index 0, otherwise
-	 * tick_freeze() and timekeeping suspension are never reached.
+	 * power-gates an idle core. Index 1 uses WFI there: the generic s2idle
+	 * selector skips fallback index 0, otherwise tick_freeze() and
+	 * timekeeping suspension are never reached. Index 0 waits awake, for a
+	 * timer that is about to fire and for a CPU latency limit that is
+	 * shorter than waking a gated core.
 	 *
-	 * Index 1 calls the cluster parking hooks, which need RCU watching:
-	 * it leaves RCU itself. Its numbers stay those of WFI, so the governors
-	 * and the s2idle selector pick what they did, and its s2idle entry is
-	 * plain WFI.
+	 * Index 1 waits awake first and calls the cluster parking hooks, which
+	 * need RCU watching: it leaves RCU itself. Its s2idle entry is plain
+	 * WFI.
 	 */
 	if (!of_machine_compatible_match(apple_cyc_ovrd_machines)) {
+		struct cpuidle_state *wait = &apple_idle_driver.states[STATE_WFI];
 		struct cpuidle_state *state = &apple_idle_driver.states[STATE_PWRDOWN];
 
-		*state = apple_idle_driver.states[STATE_WFI];
+		apple_init_wfe_events();
+
+		*state = *wait;
 		state->enter = apple_enter_wfi_park;
 		state->enter_s2idle = apple_enter_wfi_rcu;
+		state->exit_latency = 3;
+		state->target_residency = 5;
+		strscpy(state->desc, "CPU power-gated");
 		state->flags = CPUIDLE_FLAG_RCU_IDLE;
+
+		wait->enter = apple_enter_wfe;
+		wait->exit_latency = 0;
+		wait->target_residency = 0;
+		strscpy(wait->name, "WFE");
+		strscpy(wait->desc, "CPU waits awake");
+		wait->flags = CPUIDLE_FLAG_POLLING;
 	}
 
 	return cpuidle_register(&apple_idle_driver, NULL);
