@@ -249,6 +249,15 @@ enum IdleStep {
     Expire,
 }
 
+/// A lost reply to a zero interval leaves either state possible. Retry the
+/// stop while idle, but reassert the requested interval for a new reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunState {
+    Stopped,
+    Running,
+    Unconfirmed,
+}
+
 /// Who wants the reports of a service and whether calibration has already been
 /// sent in this AOP boot.
 struct Stream<T> {
@@ -263,8 +272,7 @@ struct Stream<T> {
     failed_until: Option<(T, Error)>,
     /// Set across system sleep and after unbind: no reports.
     parked: bool,
-    /// The reports are currently enabled (interval != 0).
-    active: bool,
+    run_state: RunState,
 }
 
 impl<T> Stream<T> {
@@ -275,7 +283,7 @@ impl<T> Stream<T> {
             direct_until: None,
             failed_until: None,
             parked: false,
-            active: false,
+            run_state: RunState::Stopped,
         }
     }
 
@@ -284,20 +292,37 @@ impl<T> Stream<T> {
     }
 
     fn next_action(&self) -> SyncAction {
-        match (self.want(), self.active) {
-            (true, false) => SyncAction::Start {
+        match (self.want(), self.run_state) {
+            (true, RunState::Stopped | RunState::Unconfirmed) => SyncAction::Start {
                 calibrate: !self.calibrated,
             },
-            (false, true) => SyncAction::Stop,
+            (false, RunState::Running | RunState::Unconfirmed) => SyncAction::Stop,
             _ => SyncAction::None,
         }
+    }
+
+    fn record_stop(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        self.run_state = if result.is_ok() {
+            RunState::Stopped
+        } else {
+            RunState::Unconfirmed
+        };
+        result
+    }
+
+    fn needs_stop_retry(&self) -> bool {
+        self.run_state == RunState::Unconfirmed && !self.parked && !self.want()
     }
 
     /// Evaluates the direct-read idle deadline given the milliseconds left
     /// until it expires (`<= 0` once expired).
     fn check_idle(&mut self, remaining_ms: i64) -> IdleStep {
         if self.direct_until.is_none() {
-            return IdleStep::Ignore;
+            return if self.needs_stop_retry() {
+                IdleStep::Expire
+            } else {
+                IdleStep::Ignore
+            };
         }
         if self.parked || self.buffer_on {
             self.direct_until = None;
@@ -458,25 +483,20 @@ impl Control {
     /// Starts the reports. A refused companion property leaves the service
     /// silent, so it fails the start like a refused interval; a failed start
     /// is undone (see start_or_undo()).
-    fn start_reports(&self) -> Result {
+    fn start_reports(&self, s: &mut Stream<Instant<Monotonic>>) -> Result {
         start_or_undo(
             self.companions(&START_COMPANIONS),
             (PROP_INTERVAL, self.protocol.interval_us),
             |(prop, value)| self.set(prop, &value.to_le_bytes()),
-            || self.undo_start(),
+            || {
+                let _ = s.record_stop(self.stop_reports());
+            },
         )
     }
 
     fn stop_reports(&self) -> Result {
         self.stop_companions();
         self.set(PROP_INTERVAL, &0u32.to_le_bytes())
-    }
-
-    /// Stops the reports after a failed start, best effort: the start's
-    /// error is the one returned.
-    fn undo_start(&self) {
-        self.stop_companions();
-        self.set_logged(PROP_INTERVAL, 0);
     }
 
     fn stop_companions(&self) {
@@ -507,8 +527,8 @@ impl Control {
         let mut s = self.stream.lock();
         self.calibrate()?;
         s.calibrated = true;
-        self.start_reports()?;
-        self.stop_reports()
+        self.start_reports(&mut s)?;
+        s.record_stop(self.stop_reports())
     }
 
     /// Starts or stops the reports to match their users. The caller holds the
@@ -520,15 +540,11 @@ impl Control {
                     self.calibrate()?;
                     s.calibrated = true;
                 }
-                self.start_reports()?;
-                s.active = true;
+                self.start_reports(s)?;
+                s.run_state = RunState::Running;
                 Ok(())
             }
-            SyncAction::Stop => {
-                self.stop_reports()?;
-                s.active = false;
-                Ok(())
-            }
+            SyncAction::Stop => s.record_stop(self.stop_reports()),
             SyncAction::None => Ok(()),
         }
     }
@@ -558,7 +574,15 @@ impl Control {
         }
     }
 
-    fn set_buffer(&self, on: bool) -> Result {
+    fn retry_stop(self: &Arc<Self>, s: &Stream<Instant<Monotonic>>) {
+        // The same work expires direct reads. A pending retry must never
+        // keep a subsequent successful read running past its idle window.
+        if s.needs_stop_retry() {
+            self.schedule_idle(DIRECT_IDLE_MS as u32);
+        }
+    }
+
+    fn set_buffer(self: &Arc<Self>, on: bool) -> Result {
         let mut s = self.stream.lock();
         s.buffer_on = on;
         if on {
@@ -570,6 +594,7 @@ impl Control {
             // The IIO core does not call predisable after a failed enable.
             s.buffer_on = false;
         }
+        self.retry_stop(&s);
         ret
     }
 
@@ -582,9 +607,11 @@ impl Control {
                 s.direct_until = None;
             } else if reset_cal {
                 s.calibrated = false;
-                s.active = false;
+                s.run_state = RunState::Stopped;
             }
-            self.sync_locked(&mut s)
+            let ret = self.sync_locked(&mut s);
+            self.retry_stop(&s);
+            ret
         };
         if parked {
             self.stop_idle_sync(false);
@@ -610,16 +637,16 @@ impl WorkItem for Control {
 
     fn run(this: Arc<Control>) {
         let mut s = this.stream.lock();
-        let Some(deadline) = s.direct_until else {
-            return;
-        };
-        let remaining_ms = (deadline - Instant::<Monotonic>::now()).as_millis_ceil();
+        let remaining_ms = s.direct_until.map_or(0, |deadline| {
+            (deadline - Instant::<Monotonic>::now()).as_millis_ceil()
+        });
         match s.check_idle(remaining_ms) {
             IdleStep::Ignore => {}
             IdleStep::RearmMs(delay_ms) => this.schedule_idle(delay_ms),
             IdleStep::Expire => {
                 if let Err(e) = this.sync_locked(&mut s) {
-                    dev_warn!(this.dev, "reports not stopped after idle: {:?}\n", e);
+                    dev_dbg!(this.dev, "retrying idle stop after {:?}\n", e);
+                    this.retry_stop(&s);
                 }
             }
         }
@@ -669,7 +696,7 @@ impl State {
                 return Err(e);
             }
         }
-        let started = !s.active;
+        let started = s.run_state != RunState::Running;
         if started {
             // A sample from an earlier start may be stale.
             self.sample.lock().valid = false;
@@ -682,6 +709,7 @@ impl State {
             // Polling readers must not repeat a failing start at their rate.
             let until = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);
             s.failed_until = Some((until, e));
+            self.control.retry_stop(&s);
             return Err(e);
         }
         if started {
@@ -1266,8 +1294,7 @@ impl platform::Driver for IIOAopMotionDriver {
         let pm = PmHook::new(control.clone())?;
         // Check once that the service takes the calibration and the interval,
         // then leave the reports off until someone reads them.
-        control.probe_init()?;
-        if let Err(e) = iio.register() {
+        if let Err(e) = control.probe_init().and_then(|()| iio.register()) {
             pm.unregister();
             let _ = control.shutdown();
             return Err(e);
@@ -1302,6 +1329,43 @@ mod tests {
         faux,
         soc::apple::aop::{ReportListener, SourceRing},
     };
+
+    #[test]
+    fn idle_stop_retries_without_claiming_a_reader() {
+        let mut s = Stream::<i64>::new();
+        s.run_state = RunState::Running;
+        s.direct_until = Some(0);
+        assert_eq!(s.check_idle(0), IdleStep::Expire);
+        assert_eq!(s.record_stop(Err(EIO)), Err(EIO));
+        assert!(!s.want());
+        assert!(s.needs_stop_retry());
+        assert_eq!(s.check_idle(0), IdleStep::Expire);
+        assert_eq!(s.next_action(), SyncAction::Stop);
+        assert_eq!(s.record_stop(Err(EIO)), Err(EIO));
+        assert!(s.needs_stop_retry());
+        assert_eq!(s.record_stop(Ok(())), Ok(()));
+        assert!(!s.needs_stop_retry());
+        assert_eq!(s.check_idle(0), IdleStep::Ignore);
+    }
+
+    #[test]
+    fn failed_stop_does_not_block_a_new_consumer() {
+        let mut s = Stream::<i64>::new();
+        s.calibrated = true;
+        assert_eq!(s.record_stop(Err(EIO)), Err(EIO));
+        s.parked = true;
+        assert!(!s.needs_stop_retry());
+        assert_eq!(s.check_idle(0), IdleStep::Ignore);
+        s.parked = false;
+        s.direct_until = Some(10);
+        assert_eq!(s.check_idle(10), IdleStep::RearmMs(10));
+        assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
+        s.buffer_on = true;
+        s.direct_until = None;
+        assert!(!s.needs_stop_retry());
+        assert_eq!(s.check_idle(0), IdleStep::Ignore);
+        assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
+    }
 
     /// Stands in for the AOP core. The private data of the IIO device holds
     /// the last reference to it once the test has dropped its own, so it

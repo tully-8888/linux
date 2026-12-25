@@ -42,6 +42,10 @@ def main():
              block(motion, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum CalStatus"), block(motion, "fn cal_status("),
              block(motion, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum SyncAction"),
              block(motion, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum IdleStep"),
+             block(motion, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum RunState"),
+             "const EIO: Error = Error(-5);",
+             "#[test]", block(motion, "fn idle_stop_retries_without_claiming_a_reader("),
+             "#[test]", block(motion, "fn failed_stop_does_not_block_a_new_consumer("),
              block(motion, "struct Stream<T>"),
              block(motion, "impl<T> Stream<T>"),
              const(motion, "PROP_INTERVAL"), const(motion, "PROP_MODE"),
@@ -248,7 +252,7 @@ fn calibrates_once_and_reuses_direct_stream() {
     // First direct read (X) starts reports without re-sending calibration.
     s.direct_until = Some(2_000);
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
-    s.active = true;
+    s.run_state = RunState::Running;
 
     // Subsequent Y/Z and polling reads reuse the running stream with no RPCs.
     s.direct_until = Some(2_010);
@@ -261,7 +265,7 @@ fn calibrates_once_and_reuses_direct_stream() {
     assert_eq!(s.check_idle(0), IdleStep::Expire);
     assert!(s.direct_until.is_none());
     assert_eq!(s.next_action(), SyncAction::Stop);
-    s.active = false;
+    s.run_state = RunState::Stopped;
     assert_eq!(s.next_action(), SyncAction::None);
     assert_eq!(s.check_idle(-1), IdleStep::Ignore);
 }
@@ -272,35 +276,35 @@ fn buffer_handoff_and_pm_calibration_policy() {
     s.buffer_on = true;
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
     s.calibrated = true;
-    s.active = true;
+    s.run_state = RunState::Running;
 
     // Suspend parks without clearing calibration; resume restarts interval only.
     s.parked = true;
     assert_eq!(s.next_action(), SyncAction::Stop);
-    s.active = false;
+    s.run_state = RunState::Stopped;
     s.parked = false;
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
-    s.active = true;
+    s.run_state = RunState::Running;
 
     // Hibernation clears calibration so the next start sends it once.
     s.parked = true;
     assert_eq!(s.next_action(), SyncAction::Stop);
-    s.active = false;
+    s.run_state = RunState::Stopped;
     s.parked = false;
     s.calibrated = false;
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
     s.calibrated = true;
-    s.active = true;
+    s.run_state = RunState::Running;
 
     // Disabling buffer stops immediately.
     s.buffer_on = false;
     assert_eq!(s.next_action(), SyncAction::Stop);
-    s.active = false;
+    s.run_state = RunState::Stopped;
 
     // Direct hold handed off cleanly to buffer; stale idle callback is ignored.
     s.direct_until = Some(5_000);
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
-    s.active = true;
+    s.run_state = RunState::Running;
     s.buffer_on = true;
     assert_eq!(s.check_idle(0), IdleStep::Ignore);
     assert!(s.direct_until.is_none());
@@ -332,7 +336,7 @@ fn read(s: &mut Stream<i64>, svc: &mut Service, now: i64) -> Result<(), Error> {
             return Err(e);
         }
         s.calibrated = true;
-        s.active = true;
+        s.run_state = RunState::Running;
     }
     Ok(())
 }
@@ -364,7 +368,7 @@ fn failed_start_backs_off_direct_reads() {
     assert_eq!(read(&mut s, &mut svc, 10_000 + DIRECT_IDLE_MS), Ok(()));
     assert_eq!(svc.starts, 7);
     assert!(s.failed_until.is_none());
-    assert!(s.active);
+    assert_eq!(s.run_state, RunState::Running);
     assert_eq!(read(&mut s, &mut svc, 10_040 + DIRECT_IDLE_MS), Ok(()));
     assert_eq!(svc.starts, 7);
 
@@ -393,11 +397,11 @@ fn buffer_and_sleep_end_the_backoff() {
     s.failed_until = None;
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
     s.calibrated = true;
-    s.active = true;
+    s.run_state = RunState::Running;
     assert_eq!(read(&mut s, &mut svc, 80), Ok(()));
     assert_eq!(svc.starts, 1);
     s.buffer_on = false;
-    s.active = false;
+    s.run_state = RunState::Stopped;
 
     // Sleep drops a backoff, as `set_parked()` does it, so the first read
     // after resume tries at once.
@@ -413,41 +417,38 @@ fn buffer_and_sleep_end_the_backoff() {
     assert_eq!(svc.starts, 3);
 }
 #[test]
-fn failed_stop_keeps_active_until_reset_cal() {
+fn failed_stop_is_reconciled_after_sleep() {
     let mut s = Stream::<i64>::new();
     s.calibrated = true;
     s.buffer_on = true;
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
-    s.active = true;
+    s.run_state = RunState::Running;
 
-    // A failed pre-sleep stop leaves `active` true instead of pretending the
-    // reports stopped, so an s2idle wake with no user retries stopping them.
+    // A lost pre-sleep stop reply must not suppress a buffer restart.
     s.parked = true;
     assert_eq!(s.next_action(), SyncAction::Stop);
-    // Simulate stop_reports() returning Err: `active` stays true.
-    assert!(s.active);
-
-    // After firmware suspend / hibernation (`reset_cal == true`), both
-    // `calibrated` and `active` are cleared so a running buffer cleanly
-    // recalibrates and restarts even if the pre-sleep stop failed.
+    assert_eq!(s.record_stop(Err(EIO)), Err(EIO));
     s.parked = false;
+    assert_eq!(s.next_action(), SyncAction::Start { calibrate: false });
+
+    // After firmware suspend / hibernation (`reset_cal == true`), a buffer
+    // recalibrates and restarts even if the pre-sleep stop failed.
     s.calibrated = false;
-    s.active = false;
+    s.run_state = RunState::Stopped;
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
     s.calibrated = true;
-    s.active = true;
+    s.run_state = RunState::Running;
 
     // Same for a direct read after a failed stop + `reset_cal`: next read
     // recalibrates and starts cleanly.
     s.buffer_on = false;
     assert_eq!(s.next_action(), SyncAction::Stop);
-    // Simulate failed stop leaving `active` true.
-    assert!(s.active);
+    assert_eq!(s.record_stop(Err(EIO)), Err(EIO));
     s.parked = true;
     s.direct_until = None;
     s.parked = false;
     s.calibrated = false;
-    s.active = false;
+    s.run_state = RunState::Stopped;
     assert_eq!(s.next_action(), SyncAction::None);
     s.direct_until = Some(2_000);
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
