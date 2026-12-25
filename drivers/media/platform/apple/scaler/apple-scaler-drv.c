@@ -16,7 +16,8 @@
  * of the source (OUTPUT crop selection), writes into a rectangle of the
  * destination (CAPTURE compose selection), rotates in quarter turns and
  * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
- * rotated picture).
+ * rotated picture), and boosts the detail of the axes it scales
+ * (V4L2_CID_SHARPNESS, folded into the scaling filters at no extra cost).
  */
 #include <kunit/static_stub.h>
 #include <kunit/visibility.h>
@@ -160,6 +161,8 @@ struct apple_scaler_ctx {
 	bool film_grain_set;
 	struct v4l2_ctrl_av1_film_grain film_grain;
 	struct msr23_fg_cache *fg_cache;
+	/* may change while streaming: written by s_ctrl, read by each job */
+	u8 sharpness;
 };
 
 static struct apple_scaler_ctx *asc_file_to_ctx(struct file *file)
@@ -1245,6 +1248,9 @@ static int asc_s_ctrl(struct v4l2_ctrl *c)
 	case V4L2_CID_VFLIP:
 		ctx->vflip = c->val;
 		return 0;
+	case V4L2_CID_SHARPNESS:
+		WRITE_ONCE(ctx->sharpness, c->val);
+		return 0;
 	case V4L2_CID_STATELESS_AV1_FILM_GRAIN:
 		memcpy(&ctx->film_grain, c->p_new.p_av1_film_grain, sizeof(ctx->film_grain));
 		ctx->film_grain_set = !!(ctx->film_grain.flags &
@@ -1261,9 +1267,10 @@ static const struct v4l2_ctrl_ops asc_ctrl_ops = {
 
 /*
  * MSR23: rotation in quarter turns and the mirrors (of the rotated picture),
- * and the AV1 film grain of the source frame. The film grain changes every
- * frame, through requests, so it is not one of the controls fixed while the
- * queues stream (ctx->job_ctrl).
+ * the detail boost of the scaled axes, and the AV1 film grain of the source
+ * frame. The sharpness and the film grain can change between frames (the
+ * film grain through requests), so they are not among the controls fixed
+ * while the queues stream (ctx->job_ctrl).
  */
 static int asc_ctrls_init(struct apple_scaler_ctx *ctx)
 {
@@ -1274,11 +1281,12 @@ static int asc_ctrls_init(struct apple_scaler_ctx *ctx)
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
 	struct v4l2_ctrl *ctrl;
 
-	v4l2_ctrl_handler_init(hdl, 6);
+	v4l2_ctrl_handler_init(hdl, 7);
 	ctx->rotate_ctrl = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->job_ctrl[0] = ctx->rotate_ctrl;
 	ctx->job_ctrl[1] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->job_ctrl[2] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
+	v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_SHARPNESS, 0, MSR23_SHARPNESS_MAX, 1, 0);
 	/* The core adds the class of a control by itself, but not of a compound one. */
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_CODEC_STATELESS_CLASS, 0, 0, 0, 0);
 	ctrl = v4l2_ctrl_new_custom(hdl, &film_grain, NULL);
@@ -2152,6 +2160,7 @@ static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
 	job->rotate = ctx->rotate;
 	job->hflip = ctx->hflip;
 	job->vflip = ctx->vflip;
+	job->sharpness = READ_ONCE(ctx->sharpness);
 	/* s_ctrl writes the film grain under the handler lock */
 	if (use_fg) {
 		if (ctx->fh.ctrl_handler)

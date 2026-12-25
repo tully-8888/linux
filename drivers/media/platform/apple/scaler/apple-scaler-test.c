@@ -4565,6 +4565,142 @@ static void asc_test_msr23_live_selection(struct kunit *test)
 	src_vq->streaming = 0;
 }
 
+/* ---- MSR23 sharpness and de-ringing ---- */
+
+#define T_B8_V		(0x9080 + 0x80)		/* vertical half of block 8 */
+#define T_B8_H		(0x9080 + 0x400)	/* horizontal half */
+#define T_TAP(b, i)	((b) + 0x100 + 4 * (i))
+#define T_EXTRA(b)	((b) + 0x340)
+
+static s16 t_tap(const u32 *img, u32 b, unsigned int i)
+{
+	return (s16)(msr23_word(img, T_TAP(b, i)) & 0xffff);
+}
+
+/* The 9 taps of phase @p (0..16) as the engine runs them; see msr23_filters[]. */
+static void t_phase(const u32 *img, u32 b, unsigned int p, s32 v[9])
+{
+	unsigned int k;
+
+	for (k = 0; k < 9; k++) {
+		if (!p)
+			v[k] = t_tap(img, b, (k < 4 ? 8 - k : k) * 16);
+		else if (p == 16)
+			v[k] = !k ? (s16)(msr23_word(img, T_EXTRA(b)) & 0xffff) :
+			       t_tap(img, b, (k <= 4 ? k - 1 : 8 - k) * 16);
+		else
+			v[k] = t_tap(img, b, k * 16 + p);
+	}
+}
+
+static s32 t_phase_sum(const u32 *img, u32 b, unsigned int p)
+{
+	s32 v[9], s = 0;
+	unsigned int k;
+
+	t_phase(img, b, p, v);
+	for (k = 0; k < 9; k++)
+		s += v[k];
+	return s;
+}
+
+static void t_build_up2(struct kunit *test, u32 *img, u8 sharp)
+{
+	struct msr23_job job = { .sharpness = sharp };
+	struct msr23_built out;
+
+	/* 1080p -> 4K horizontally, 1:1 vertically, Y'CbCr: no vertical filter */
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 3840, 1080, 1, 1);
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+}
+
+/*
+ * Sharpness folds the boost [-a, 1 + 2a, -a], a = sharpness / 32, into the
+ * scaled axis's filter: phase 0 of the upscaling filter (the source pixel
+ * itself) becomes [-128 s, 4096 + 256 s, -128 s], every phase keeps its sum,
+ * both halves of each word carry the tap, and the unscaled axis is untouched.
+ */
+static void asc_test_msr23_sharpness(struct kunit *test)
+{
+	u32 *ref = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct msr23_job job = {};
+	unsigned int s, p, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ref);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	t_build_up2(test, ref, 0);
+	/* the designed filter: phase 0 passes the source pixel */
+	KUNIT_EXPECT_EQ(test, t_tap(ref, T_B8_H, 4 * 16), 4096);
+	KUNIT_EXPECT_EQ(test, t_tap(ref, T_B8_H, 5 * 16), 0);
+
+	for (s = 1; s <= MSR23_SHARPNESS_MAX; s++) {
+		s32 v[9];
+
+		t_build_up2(test, img, s);
+		KUNIT_EXPECT_EQ(test, t_tap(img, T_B8_H, 4 * 16), 4096 + 256 * (s32)s);
+		KUNIT_EXPECT_EQ(test, t_tap(img, T_B8_H, 5 * 16), -128 * (s32)s);
+		KUNIT_EXPECT_EQ(test, t_tap(img, T_B8_H, 6 * 16), 0);
+		for (p = 0; p <= 16; p++)
+			KUNIT_EXPECT_EQ_MSG(test, t_phase_sum(img, T_B8_H, p),
+					    t_phase_sum(ref, T_B8_H, p), "s %u phase %u", s, p);
+		/* the half-pixel phase stays symmetric and gets steeper */
+		t_phase(img, T_B8_H, 16, v);
+		KUNIT_EXPECT_EQ(test, v[3], v[6]);
+		KUNIT_EXPECT_EQ(test, v[4], v[5]);
+		KUNIT_EXPECT_LT(test, v[3], t_tap(ref, T_B8_H, 2 * 16));
+		KUNIT_EXPECT_GT(test, v[4], t_tap(ref, T_B8_H, 3 * 16));
+		for (i = 0; i < 144; i++) {
+			u32 w = msr23_word(img, T_TAP(T_B8_H, i));
+
+			KUNIT_EXPECT_EQ(test, w >> 16, w & 0xffff);
+			/* below 2.0 in Q12, the top value included */
+			KUNIT_EXPECT_LT(test, abs(t_tap(img, T_B8_H, i)), 8192);
+		}
+		/* the vertical axis runs no filter (Y'CbCr at 1:1) */
+		for (i = 0; i < 144; i++)
+			KUNIT_EXPECT_EQ(test, msr23_word(img, T_TAP(T_B8_V, i)), 0U);
+		/* nothing but the horizontal filter words changes */
+		for (i = 0; i < MSR23_IMG_LEN / 4; i++) {
+			u32 o = 4 * i;
+
+			if (o >= T_TAP(T_B8_H, 0) && o <= T_EXTRA(T_B8_H))
+				continue;
+			KUNIT_EXPECT_EQ_MSG(test, img[i], ref[i], "s %u word %#x", s, o);
+		}
+	}
+
+	/* 1:1 on both axes: an R'G'B' job runs the pass-through filter, never sharpened */
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 640, 480, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 640, 480, 4, 0);
+	memset(ref, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, ref, &(struct msr23_built){}), 0);
+	job.sharpness = MSR23_SHARPNESS_MAX;
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &(struct msr23_built){}), 0);
+	KUNIT_EXPECT_MEMEQ(test, img, ref, MSR23_IMG_LEN);
+
+	/* downscaling: the 2x filter keeps every phase's sum too */
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 1920, 1080, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 960, 540, 4, 0);
+	job.sharpness = 0;
+	memset(ref, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, ref, &(struct msr23_built){}), 0);
+	job.sharpness = 8;
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &(struct msr23_built){}), 0);
+	for (p = 0; p <= 16; p++) {
+		KUNIT_EXPECT_EQ(test, t_phase_sum(img, T_B8_H, p), t_phase_sum(ref, T_B8_H, p));
+		KUNIT_EXPECT_EQ(test, t_phase_sum(img, T_B8_V, p), t_phase_sum(ref, T_B8_V, p));
+	}
+	KUNIT_EXPECT_GT(test, t_tap(img, T_B8_H, 4 * 16), t_tap(ref, T_B8_H, 4 * 16));
+
+	job.sharpness = MSR23_SHARPNESS_MAX + 1;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -4615,6 +4751,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_vb2_padded, asc_prep_gen_params),
 	KUNIT_CASE(asc_test_msr23_live_selection),
+	KUNIT_CASE(asc_test_msr23_sharpness),
 	{}
 };
 
