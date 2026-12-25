@@ -331,6 +331,22 @@ static const u32 msr23_dering[2][13] = {
 };
 
 /*
+ * De-ringing word 11: the share of the filter's overshoot past the minimum
+ * and maximum of the source pixels around an output pixel that the axis
+ * keeps, in Q12 (bits 12:0, 0x1000 keeps all of it, 0 clips the result to
+ * that range: no halo). The constants above keep 0x666, 40 %.
+ */
+#define MSR23_DERING_KEEP	11
+#define MSR23_DERING_KEEP_ONE	0x1000
+
+/* The share kept for a de-ringing level (the percentage removed). */
+static u32 msr23_dering_keep(unsigned int dering)
+{
+	return DIV_ROUND_CLOSEST((MSR23_DERING_MAX - dering) * MSR23_DERING_KEEP_ONE,
+				 MSR23_DERING_MAX);
+}
+
+/*
  * The 2x2 ordered dither (Bayer [[0, 2], [3, 1]], tiled 4x4) for a 10-bit
  * source written at 8 bits.
  */
@@ -549,8 +565,12 @@ static int msr23_axis(u32 *img, u32 src, u32 dst, bool horizontal, bool yuv_src,
 	W(img, b + 0x18, inv);
 	if (scaled)
 		for (i = 0; i < ARRAY_SIZE(msr23_dering[0]); i++) {
-			W(img, b + 0x1c + 8 * i, msr23_dering[step < BIT(22)][i]);
-			W(img, b + 0x20 + 8 * i, msr23_dering[step < BIT(22)][i]);
+			u32 v = msr23_dering[step < BIT(22)][i];
+
+			if (i == MSR23_DERING_KEEP && job->dering_set)
+				v = msr23_dering_keep(job->dering);
+			W(img, b + 0x1c + 8 * i, v);
+			W(img, b + 0x20 + 8 * i, v);
 		}
 	W(img, b + (horizontal ? 0xe0 : 0xfc), 0x12345678);
 	if (scaled || !yuv_src) {
@@ -787,7 +807,8 @@ int msr23_check(const struct msr23_job *job)
 	}
 	if (job->film_grain_en && msr23_check_film_grain(&job->film_grain))
 		return -EINVAL;
-	if (job->sharpness > MSR23_SHARPNESS_MAX)
+	if (job->sharpness > MSR23_SHARPNESS_MAX ||
+	    (job->dering_set && job->dering > MSR23_DERING_MAX))
 		return -EINVAL;
 	return 0;
 }

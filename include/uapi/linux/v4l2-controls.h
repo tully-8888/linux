@@ -289,6 +289,20 @@ enum v4l2_colorfx {
 #define V4L2_CID_APPLE_ISP_FACE_DETECTION	(V4L2_CID_USER_APPLE_ISP_BASE + 0)
 
 /*
+ * The base for the Apple scaler (MSR) driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_APPLE_SCALER_BASE		(V4L2_CID_USER_BASE + 0x1260)
+
+/*
+ * De-ringing of the scaled axes, 0 to 100: the share, in percent, of the
+ * scaling filter's overshoot past the minimum and maximum of the nearby
+ * source pixels that the scaler removes at edges. 0 keeps the filter's
+ * ringing, 100 leaves no halo; the default is the engine's own 60.
+ */
+#define V4L2_CID_APPLE_SCALER_DERING		(V4L2_CID_USER_APPLE_SCALER_BASE + 0)
+
+/*
  * The base for the ST DCMIPP driver controls.
  * We reserve 16 controls for this driver
  */

@@ -4607,6 +4607,7 @@ static void asc_test_msr23_live_selection(struct kunit *test)
 #define T_B8_H		(0x9080 + 0x400)	/* horizontal half */
 #define T_TAP(b, i)	((b) + 0x100 + 4 * (i))
 #define T_EXTRA(b)	((b) + 0x340)
+#define T_DERING(b, i)	((b) + 0x1c + 8 * (i))
 
 static s16 t_tap(const u32 *img, u32 b, unsigned int i)
 {
@@ -4640,9 +4641,9 @@ static s32 t_phase_sum(const u32 *img, u32 b, unsigned int p)
 	return s;
 }
 
-static void t_build_up2(struct kunit *test, u32 *img, u8 sharp)
+static void t_build_up2(struct kunit *test, u32 *img, u8 sharp, bool dset, u8 dering)
 {
-	struct msr23_job job = { .sharpness = sharp };
+	struct msr23_job job = { .sharpness = sharp, .dering_set = dset, .dering = dering };
 	struct msr23_built out;
 
 	/* 1080p -> 4K horizontally, 1:1 vertically, Y'CbCr: no vertical filter */
@@ -4667,7 +4668,7 @@ static void asc_test_msr23_sharpness(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, ref);
 	KUNIT_ASSERT_NOT_NULL(test, img);
-	t_build_up2(test, ref, 0);
+	t_build_up2(test, ref, 0, false, 0);
 	/* the designed filter: phase 0 passes the source pixel */
 	KUNIT_EXPECT_EQ(test, t_tap(ref, T_B8_H, 4 * 16), 4096);
 	KUNIT_EXPECT_EQ(test, t_tap(ref, T_B8_H, 5 * 16), 0);
@@ -4675,7 +4676,7 @@ static void asc_test_msr23_sharpness(struct kunit *test)
 	for (s = 1; s <= MSR23_SHARPNESS_MAX; s++) {
 		s32 v[9];
 
-		t_build_up2(test, img, s);
+		t_build_up2(test, img, s, false, 0);
 		KUNIT_EXPECT_EQ(test, t_tap(img, T_B8_H, 4 * 16), 4096 + 256 * (s32)s);
 		KUNIT_EXPECT_EQ(test, t_tap(img, T_B8_H, 5 * 16), -128 * (s32)s);
 		KUNIT_EXPECT_EQ(test, t_tap(img, T_B8_H, 6 * 16), 0);
@@ -4737,6 +4738,117 @@ static void asc_test_msr23_sharpness(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
 }
 
+/*
+ * De-ringing sets word 11 of each scaled axis's de-ringing constants: the
+ * share of the overshoot kept, Q12, (100 - level) % of 0x1000. Level 60 and
+ * a job without a level give the engine's constant 0x666.
+ */
+static void asc_test_msr23_dering(struct kunit *test)
+{
+	static const struct { u8 level; u32 keep; } cases[] = {
+		{ 60, 0x666 }, { 100, 0 }, { 0, 0x1000 }, { 75, 0x400 }, { 50, 0x800 },
+	};
+	u32 *ref = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct msr23_job job = {};
+	unsigned int c, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ref);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	t_build_up2(test, ref, 0, false, 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(ref, T_DERING(T_B8_H, 11)), 0x666U);
+	KUNIT_EXPECT_EQ(test, msr23_word(ref, T_DERING(T_B8_H, 11) + 4), 0x666U);
+	/* the unscaled axis gets no de-ringing constants */
+	KUNIT_EXPECT_EQ(test, msr23_word(ref, T_DERING(T_B8_V, 11)), 0U);
+
+	for (c = 0; c < ARRAY_SIZE(cases); c++) {
+		t_build_up2(test, img, 0, true, cases[c].level);
+		for (i = 0; i < MSR23_IMG_LEN / 4; i++) {
+			u32 o = 4 * i;
+
+			if (o == T_DERING(T_B8_H, 11) || o == T_DERING(T_B8_H, 11) + 4)
+				KUNIT_EXPECT_EQ_MSG(test, img[i], cases[c].keep, "level %u",
+						    cases[c].level);
+			else
+				KUNIT_EXPECT_EQ_MSG(test, img[i], ref[i], "level %u word %#x",
+						    cases[c].level, o);
+		}
+	}
+
+	/* both axes when both scale, downscaling too */
+	job.dering_set = true;
+	job.dering = 100;
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 1920, 1080, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 960, 540, 4, 0);
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &(struct msr23_built){}), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_DERING(T_B8_H, 11)), 0U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_DERING(T_B8_V, 11)), 0U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_DERING(T_B8_V, 12)), 0x333U);
+
+	job.dering = MSR23_DERING_MAX + 1;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.dering_set = false;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+}
+
+/*
+ * The controls: sharpness (0..15, default 0) and de-ringing (0..100, default
+ * the engine's 60) reach the job, can change between jobs, and are clamped to
+ * their ranges.
+ */
+static void asc_test_msr23_enhance_ctrls(struct kunit *test)
+{
+	struct v4l2_ctrl *sharp, *dering;
+	struct v4l2_ctrl_handler *hdl;
+	struct apple_scaler_ctx *ctx;
+	struct apple_scaler *asc;
+	struct msr23_job job;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "asc-enhance-ctrls");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	asc = asc_kunit_alloc_dev(dev, NULL, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	ctx = asc_kunit_alloc_ctx(asc, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hdl = asc_kunit_init_msr23_ctx(ctx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdl);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_ctrls_action, ctx), 0);
+
+	sharp = v4l2_ctrl_find(hdl, V4L2_CID_SHARPNESS);
+	dering = v4l2_ctrl_find(hdl, V4L2_CID_APPLE_SCALER_DERING);
+	KUNIT_ASSERT_NOT_NULL(test, sharp);
+	KUNIT_ASSERT_NOT_NULL(test, dering);
+	KUNIT_EXPECT_PTR_EQ(test, sharp->cluster, dering->cluster);
+	KUNIT_EXPECT_EQ(test, sharp->ncontrols, 2U);
+	KUNIT_EXPECT_EQ(test, sharp->minimum, 0);
+	KUNIT_EXPECT_EQ(test, sharp->maximum, MSR23_SHARPNESS_MAX);
+	KUNIT_EXPECT_EQ(test, sharp->default_value, 0);
+	KUNIT_EXPECT_EQ(test, dering->minimum, 0);
+	KUNIT_EXPECT_EQ(test, dering->maximum, MSR23_DERING_MAX);
+	KUNIT_EXPECT_EQ(test, dering->default_value, MSR23_DERING_DEFAULT);
+	KUNIT_EXPECT_EQ(test, dering->type, V4L2_CTRL_TYPE_INTEGER);
+
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_EQ(test, job.sharpness, 0);
+	KUNIT_EXPECT_TRUE(test, job.dering_set);
+	KUNIT_EXPECT_EQ(test, job.dering, MSR23_DERING_DEFAULT);
+
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(sharp, 9), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(dering, 100), 0);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_EQ(test, job.sharpness, 9);
+	KUNIT_EXPECT_EQ(test, job.dering, 100);
+
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(sharp, 99), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(dering, 250), 0);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_EQ(test, job.sharpness, MSR23_SHARPNESS_MAX);
+	KUNIT_EXPECT_EQ(test, job.dering, MSR23_DERING_MAX);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -4789,6 +4901,8 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_oversized_format),
 	KUNIT_CASE(asc_test_msr23_live_selection),
 	KUNIT_CASE(asc_test_msr23_sharpness),
+	KUNIT_CASE(asc_test_msr23_dering),
+	KUNIT_CASE(asc_test_msr23_enhance_ctrls),
 	{}
 };
 
