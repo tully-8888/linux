@@ -17,7 +17,9 @@
  * destination (CAPTURE compose selection), rotates in quarter turns and
  * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
  * rotated picture), and boosts the detail of the axes it scales
- * (V4L2_CID_SHARPNESS, folded into the scaling filters at no extra cost).
+ * (V4L2_CID_SHARPNESS, folded into the scaling filters at no extra cost)
+ * and sets how much of the filters' ringing it removes at edges
+ * (V4L2_CID_APPLE_SCALER_DERING).
  */
 #include <kunit/static_stub.h>
 #include <kunit/visibility.h>
@@ -156,13 +158,15 @@ struct apple_scaler_ctx {
 	struct v4l2_ctrl *rotate_ctrl;
 	/* fixed while either queue streams: msr23_work() reads them without asc->lock */
 	struct v4l2_ctrl *job_ctrl[3];
+	struct v4l2_ctrl *enhance_ctrl[2];
 	u16 rotate;
 	bool hflip, vflip;
 	bool film_grain_set;
 	struct v4l2_ctrl_av1_film_grain film_grain;
 	struct msr23_fg_cache *fg_cache;
-	/* may change while streaming: written by s_ctrl, read by each job */
+	/* may change while streaming: written by s_ctrl under hdl.lock */
 	u8 sharpness;
+	u8 dering;
 };
 
 static struct apple_scaler_ctx *asc_file_to_ctx(struct file *file)
@@ -1249,7 +1253,8 @@ static int asc_s_ctrl(struct v4l2_ctrl *c)
 		ctx->vflip = c->val;
 		return 0;
 	case V4L2_CID_SHARPNESS:
-		WRITE_ONCE(ctx->sharpness, c->val);
+		ctx->sharpness = ctx->enhance_ctrl[0]->val;
+		ctx->dering = ctx->enhance_ctrl[1]->val;
 		return 0;
 	case V4L2_CID_STATELESS_AV1_FILM_GRAIN:
 		memcpy(&ctx->film_grain, c->p_new.p_av1_film_grain, sizeof(ctx->film_grain));
@@ -1267,10 +1272,10 @@ static const struct v4l2_ctrl_ops asc_ctrl_ops = {
 
 /*
  * MSR23: rotation in quarter turns and the mirrors (of the rotated picture),
- * the detail boost of the scaled axes, and the AV1 film grain of the source
- * frame. The sharpness and the film grain can change between frames (the
- * film grain through requests), so they are not among the controls fixed
- * while the queues stream (ctx->job_ctrl).
+ * the detail boost and de-ringing of the scaled axes, and the AV1 film grain
+ * of the source frame. The sharpness, the de-ringing and the film grain can
+ * change between frames (the film grain through requests), so they are not
+ * among the controls fixed while the queues stream (ctx->job_ctrl).
  */
 static int asc_ctrls_init(struct apple_scaler_ctx *ctx)
 {
@@ -1278,15 +1283,27 @@ static int asc_ctrls_init(struct apple_scaler_ctx *ctx)
 		.ops = &asc_ctrl_ops,
 		.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
 	};
+	static const struct v4l2_ctrl_config dering = {
+		.ops = &asc_ctrl_ops,
+		.id = V4L2_CID_APPLE_SCALER_DERING,
+		.name = "De-ringing",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.max = MSR23_DERING_MAX,
+		.step = 1,
+		.def = MSR23_DERING_DEFAULT,
+	};
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
 	struct v4l2_ctrl *ctrl;
 
-	v4l2_ctrl_handler_init(hdl, 7);
+	v4l2_ctrl_handler_init(hdl, 8);
 	ctx->rotate_ctrl = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->job_ctrl[0] = ctx->rotate_ctrl;
 	ctx->job_ctrl[1] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->job_ctrl[2] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
-	v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_SHARPNESS, 0, MSR23_SHARPNESS_MAX, 1, 0);
+	ctx->enhance_ctrl[0] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_SHARPNESS,
+						 0, MSR23_SHARPNESS_MAX, 1, 0);
+	ctx->enhance_ctrl[1] = v4l2_ctrl_new_custom(hdl, &dering, NULL);
+	ctx->dering = MSR23_DERING_DEFAULT;
 	/* The core adds the class of a control by itself, but not of a compound one. */
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_CODEC_STATELESS_CLASS, 0, 0, 0, 0);
 	ctrl = v4l2_ctrl_new_custom(hdl, &film_grain, NULL);
@@ -1298,8 +1315,10 @@ static int asc_ctrls_init(struct apple_scaler_ctx *ctx)
 		v4l2_ctrl_handler_free(hdl);
 		ctx->rotate_ctrl = NULL;
 		memset(ctx->job_ctrl, 0, sizeof(ctx->job_ctrl));
+		memset(ctx->enhance_ctrl, 0, sizeof(ctx->enhance_ctrl));
 		return ret;
 	}
+	v4l2_ctrl_cluster(ARRAY_SIZE(ctx->enhance_ctrl), ctx->enhance_ctrl);
 	ctx->fh.ctrl_handler = hdl;
 	return 0;
 }
@@ -2160,18 +2179,19 @@ static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
 	job->rotate = ctx->rotate;
 	job->hflip = ctx->hflip;
 	job->vflip = ctx->vflip;
-	job->sharpness = READ_ONCE(ctx->sharpness);
-	/* s_ctrl writes the film grain under the handler lock */
-	if (use_fg) {
-		if (ctx->fh.ctrl_handler)
-			mutex_lock(ctx->hdl.lock);
-		if (ctx->film_grain_set) {
-			job->film_grain_en = true;
-			job->film_grain = ctx->film_grain;
-		}
-		if (ctx->fh.ctrl_handler)
-			mutex_unlock(ctx->hdl.lock);
+	/* s_ctrl writes sharpness, de-ringing and film grain under the handler lock */
+	if (ctx->fh.ctrl_handler)
+		mutex_lock(ctx->hdl.lock);
+	job->sharpness = ctx->sharpness;
+	/* without controls, the engine's de-ringing constants */
+	job->dering_set = !!ctx->fh.ctrl_handler;
+	job->dering = ctx->dering;
+	if (use_fg && ctx->film_grain_set) {
+		job->film_grain_en = true;
+		job->film_grain = ctx->film_grain;
 	}
+	if (ctx->fh.ctrl_handler)
+		mutex_unlock(ctx->hdl.lock);
 	return msr23_check(job);
 }
 

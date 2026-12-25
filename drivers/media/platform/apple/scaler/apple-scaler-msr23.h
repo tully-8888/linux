@@ -56,6 +56,14 @@
 #define MSR23_SHARPNESS_MAX	15
 #define MSR23_SHARPNESS_DIV	32
 
+/*
+ * De-ringing of the scaled axes: the share, in percent, of the filter's
+ * overshoot past the source's local minimum and maximum that is removed at
+ * edges. The engine's constants remove 60 %; 100 leaves no halo.
+ */
+#define MSR23_DERING_MAX	100
+#define MSR23_DERING_DEFAULT	60
+
 /**
  * struct msr23_block - one block of a job
  * @id: block (register group) id
@@ -105,6 +113,8 @@ struct msr23_pic {
  *	and added by block 4 when V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN is set
  * @sharpness: detail boost of the scaled axes, 0 (none: the filters as
  *	designed) to MSR23_SHARPNESS_MAX
+ * @dering_set: @dering holds the de-ringing (else the engine's constants)
+ * @dering: de-ringing of the scaled axes, 0 to MSR23_DERING_MAX
  *
  * The rectangles are in pixels, with even origins and sizes.
  */
@@ -118,6 +128,8 @@ struct msr23_job {
 	bool film_grain_en;
 	struct v4l2_ctrl_av1_film_grain film_grain;
 	u8 sharpness;
+	bool dering_set;
+	u8 dering;
 };
 
 /**
