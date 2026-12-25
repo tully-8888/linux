@@ -1096,7 +1096,7 @@ static int sve_set(struct task_struct *target,
 		   unsigned int pos, unsigned int count,
 		   const void *kbuf, const void __user *ubuf)
 {
-	if (!system_supports_sve() && !system_supports_sme())
+	if (!system_supports_sve() && !task_sees_sme(target))
 		return -EINVAL;
 
 	return sve_set_common(target, regset, pos, count, kbuf, ubuf,
@@ -1111,7 +1111,7 @@ static int ssve_get(struct task_struct *target,
 		   const struct user_regset *regset,
 		   struct membuf to)
 {
-	if (!system_supports_sme())
+	if (!task_sees_sme(target))
 		return -EINVAL;
 
 	return sve_get_common(target, regset, to, ARM64_VEC_SME);
@@ -1122,7 +1122,7 @@ static int ssve_set(struct task_struct *target,
 		    unsigned int pos, unsigned int count,
 		    const void *kbuf, const void __user *ubuf)
 {
-	if (!system_supports_sme())
+	if (!task_sees_sme(target))
 		return -EINVAL;
 
 	return sve_set_common(target, regset, pos, count, kbuf, ubuf,
@@ -1137,7 +1137,7 @@ static int za_get(struct task_struct *target,
 	unsigned int vq;
 	unsigned long start, end;
 
-	if (!system_supports_sme())
+	if (!task_sees_sme(target))
 		return -EINVAL;
 
 	/* Header */
@@ -1188,7 +1188,7 @@ static int za_set(struct task_struct *target,
 	unsigned int vq;
 	unsigned long start, end;
 
-	if (!system_supports_sme())
+	if (!task_sees_sme(target))
 		return -EINVAL;
 
 	/* Header */
@@ -1271,7 +1271,7 @@ static int zt_get(struct task_struct *target,
 		  const struct user_regset *regset,
 		  struct membuf to)
 {
-	if (!system_supports_sme2())
+	if (!system_supports_sme2() || !task_sees_sme(target))
 		return -EINVAL;
 
 	/*
@@ -1294,7 +1294,7 @@ static int zt_set(struct task_struct *target,
 {
 	int ret;
 
-	if (!system_supports_sme2())
+	if (!system_supports_sme2() || !task_sees_sme(target))
 		return -EINVAL;
 
 	/* Ensure SVE storage in case this is first use of SME */

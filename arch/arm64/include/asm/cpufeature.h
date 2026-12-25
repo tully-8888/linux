@@ -483,6 +483,7 @@ extern DECLARE_BITMAP(boot_cpucaps, ARM64_NCAPS);
 bool this_cpu_has_cap(unsigned int cap);
 void cpu_set_feature(unsigned int num);
 bool cpu_have_feature(unsigned int num);
+bool cpu_feature_visible(unsigned int num);
 unsigned long cpu_get_elf_hwcap(void);
 unsigned long cpu_get_elf_hwcap2(void);
 unsigned long cpu_get_elf_hwcap3(void);

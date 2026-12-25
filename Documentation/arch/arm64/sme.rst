@@ -39,6 +39,25 @@ model features for SME is included in Appendix A.
   following sections: software that needs to verify that those interfaces are
   present must check for HWCAP2_SME instead.
 
+* Some CPUs have SME but no SVE, and userspace that takes SME to imply SVE
+  crashes on them. On such systems SME is only there for a thread whose SME
+  vector length was asked for with PR_SME_SET_VL (see section 6), and for the
+  threads and processes it creates. For every other thread the SME hwcaps are
+  clear, the SME fields of the ID registers read as zero, SME instructions
+  raise SIGILL, and signal frames and ptrace have no streaming mode, ZA or ZTn
+  state. TPIDR2_EL0 is the exception: every thread can access it, and signal
+  frames and NT_ARM_TLS always have it. All this follows the vector length
+  across execve(): it ends there unless PR_SME_VL_INHERIT is set, and with
+  PR_SME_SET_VL_ONEXEC it starts there. PR_SME_GET_VL works in every thread, so
+  a program can find out that SME is there to ask for. Booting with
+  id_aa64pfr1.sme=<version> shows SME to every thread.
+
+  The aux vector is written by execve(). A thread that asks for SME without
+  PR_SME_SET_VL_ONEXEC can use the instructions, the ID registers and
+  /proc/cpuinfo at once, but getauxval(AT_HWCAP2) keeps the value from the
+  start of the program. Code that looks at AT_HWCAP2, as many libraries do,
+  needs a program that was started with SME.
+
 * There are a number of optional SME features, presence of these is reported
   through AT_HWCAP2 through:
 
