@@ -4,6 +4,7 @@
  */
 
 #include <linux/linkage.h>
+#include <linux/sizes.h>
 
 #include <asm/asm-uaccess.h>
 #include <asm/assembler.h>
@@ -59,6 +60,8 @@
 	USER_CPY(9996f, 0, cpyfert [\dst]!, [\src]!, \count!)
 	.endm
 
+#define LARGE_COPY_MIN SZ_16K
+
 end	.req	x5
 srcin	.req	x15
 SYM_FUNC_START(__arch_copy_from_user)
@@ -67,6 +70,47 @@ SYM_FUNC_START(__arch_copy_from_user)
 #include "copy_template.S"
 	mov	x0, #0				// Nothing to copy
 	ret
+
+	/*
+	 * Keep every user access unprivileged. Align the source to avoid
+	 * crossing a page with any one load.
+	 */
+.Llarge_copy:
+	tst	src, #7
+	b.eq	1f
+	USER(9998f, ldtrb tmp1w, [src])
+	strb	tmp1w, [dst], #1
+	add	src, src, #1
+	sub	count, count, #1
+	b	.Llarge_copy
+1:	USER(2f, ldtr A_l, [src])
+	USER(2f, ldtr A_h, [src, #8])
+	USER(2f, ldtr B_l, [src, #16])
+	USER(2f, ldtr B_h, [src, #24])
+	USER(2f, ldtr C_l, [src, #32])
+	USER(2f, ldtr C_h, [src, #40])
+	USER(2f, ldtr D_l, [src, #48])
+	USER(2f, ldtr D_h, [src, #56])
+	stp	A_l, A_h, [dst]
+	stp	B_l, B_h, [dst, #16]
+	stp	C_l, C_h, [dst, #32]
+	stp	D_l, D_h, [dst, #48]
+	add	src, src, #64
+	add	dst, dst, #64
+	sub	count, count, #64
+	cmp	count, #64
+	b.hs	1b
+	/*
+	 * No store in a faulting block has executed. Drain its readable
+	 * prefix with the same unprivileged loads as the short tail.
+	 */
+2:	cmp	count, #8
+	b.lo	.Ltiny15
+	USER(9998f, ldtr tmp1, [src])
+	str	tmp1, [dst], #8
+	add	src, src, #8
+	sub	count, count, #8
+	b	2b
 
 	// Exception fixups
 9996:	b.cs	9997f
