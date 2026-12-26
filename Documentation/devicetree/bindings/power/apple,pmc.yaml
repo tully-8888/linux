@@ -440,9 +440,10 @@ patternProperties:
             maximum: 15
         description:
           The DCS and fabric state pair a CPU cluster busy in the top quarter
-          of its frequency range requests on this board outside the low-power
-          platform profile, taken from the CLPC floor residency macOS shows on
-          it in its default energy mode. Each index is a 4-bit PMC rail field;
+          of its frequency range, or at a frequency limit in the quarter below
+          that, requests on this board outside the low-power platform profile,
+          taken from the CLPC floor residency macOS shows on it in its default
+          energy mode. Each index is a 4-bit PMC rail field;
           an index above 15, or a cell count other than two, is rejected and
           the SoC's table applies. Without the property, or while the
           low-power platform profile is active, the SoC's table applies.
