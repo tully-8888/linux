@@ -244,6 +244,9 @@ struct Service {
     sequence: Atomic<u32>,
     /// In `pwrd`.
     running: AtomicFlag,
+    /// The jack and array need a verified stop even if a power reply was lost.
+    /// The speaker tracks this separately in `SpkrState`.
+    unconfirmed: AtomicFlag,
     /// Stop and restart the serializer on every prepare, so that a stream
     /// restarted after an underrun begins on a frame boundary. The mono
     /// speaker has one slot per frame and keeps its clocks running instead:
@@ -259,8 +262,26 @@ impl Service {
             name,
             sequence: Atomic::new(0),
             running: AtomicFlag::new(false),
+            unconfirmed: AtomicFlag::new(false),
             restart_on_prepare,
         }
+    }
+
+    /// ALSA serializes transitions. The array also flushes its start work
+    /// before stopping. A request may have taken effect even on error.
+    fn request(&self, state: u32, set_power: impl FnOnce(u32) -> Result) -> Result {
+        let ret = set_power(state);
+        self.running
+            .store(state == POWER_STATE_PWRD && ret.is_ok(), Relaxed);
+        self.unconfirmed.store(ret.is_err(), Relaxed);
+        ret
+    }
+
+    fn stop(&self, set_power: impl FnOnce(u32) -> Result) -> Result {
+        if self.running.load(Relaxed) || self.unconfirmed.load(Relaxed) {
+            self.request(POWER_STATE_PW0, set_power)?;
+        }
+        Ok(())
     }
 }
 
@@ -1025,12 +1046,11 @@ impl T8152AopAudio {
     /// serializer leaves.
     fn startup(&self, svc: &Service) -> Result<()> {
         self.attach(svc)?;
-        self.set_power(svc, POWER_STATE_PW0)?;
+        svc.request(POWER_STATE_PW0, |state| self.set_power(svc, state))?;
         if let Err(e) = self.mca_up() {
             let _ = self.set_power(svc, POWER_STATE_PW0);
             return Err(e);
         }
-        svc.running.store(false, Relaxed);
         Ok(())
     }
 
@@ -1162,9 +1182,7 @@ impl T8152AopAudio {
         if svc.running.load(Relaxed) {
             return Ok(());
         }
-        self.set_power(svc, POWER_STATE_PWRD)?;
-        svc.running.store(true, Relaxed);
-        Ok(())
+        svc.request(POWER_STATE_PWRD, |state| self.set_power(svc, state))
     }
 
     /// The clocks run from prepare on: the codecs see a bit clock as soon
@@ -1172,19 +1190,15 @@ impl T8152AopAudio {
     /// without closing the back-end; a service that restarts on prepare
     /// retires its run so that the next start begins afresh.
     fn prepare(&self, svc: &Service) -> Result<()> {
-        if svc.restart_on_prepare && svc.running.load(Relaxed) {
-            self.set_power(svc, POWER_STATE_PW0)?;
-            svc.running.store(false, Relaxed);
+        if svc.restart_on_prepare {
+            svc.stop(|state| self.set_power(svc, state))?;
         }
         self.run(svc)
     }
 
     fn shutdown(&self, svc: &Service) {
-        if svc.running.load(Relaxed) {
-            if let Err(e) = self.set_power(svc, POWER_STATE_PW0) {
-                dev_err!(self.dev, "{}: pw0 failed: {:?}\n", svc.name, e);
-            }
-            svc.running.store(false, Relaxed);
+        if let Err(e) = svc.stop(|state| self.set_power(svc, state)) {
+            dev_err!(self.dev, "{}: pw0 failed: {:?}\n", svc.name, e);
         }
         self.mca_down();
     }
@@ -1193,10 +1207,9 @@ impl T8152AopAudio {
     /// LEAP leaves, before the capture requests its ADMAC channel.
     fn hpai_startup(&self) -> Result<()> {
         self.attach(&self.hpai)?;
-        self.set_power(&self.hpai, POWER_STATE_PW0)?;
-        self.leaves_up(&self.leap, "LEAP")?;
-        self.hpai.running.store(false, Relaxed);
-        Ok(())
+        self.hpai
+            .request(POWER_STATE_PW0, |state| self.set_power(&self.hpai, state))?;
+        self.leaves_up(&self.leap, "LEAP")
     }
 
     fn hpai_go(&self) -> Result<()> {
@@ -1217,49 +1230,28 @@ impl T8152AopAudio {
         unsafe { bindings::flush_work(Work::raw_get(&self.hpai_start_work)) };
     }
 
-    /// Microphone close, after the channel is released: `pw0 ` then leaves.
-    /// The indicator goes only once the firmware confirmed the stop.
+    /// Only close releases the leaves. The DMA channel needs them until
+    /// release, even if the PCM has already freed its capture buffer.
     fn hpai_shutdown(&self) {
-        self.flush_hpai_start();
-        let mut stopped = true;
-        if self.hpai.running.load(Relaxed) {
-            if let Err(e) = self.set_power(&self.hpai, POWER_STATE_PW0) {
-                dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
-                stopped = false;
-            }
-            self.hpai.running.store(false, Relaxed);
-        }
+        let _ = self.hpai_idle();
         Self::leaves_down(&self.leap);
-        self.hpai_gate.release(&self.dev, stopped);
     }
 
-    /// `pw0 ` if running, returning whether the array is stopped.  A failed
-    /// stop leaves it marked running, so the indicator stays.
-    fn hpai_stop(&self) -> bool {
-        if !self.hpai.running.load(Relaxed) {
-            return true;
-        }
-        match self.set_power(&self.hpai, POWER_STATE_PW0) {
-            Ok(()) => {
-                self.hpai.running.store(false, Relaxed);
-                true
-            }
-            Err(e) => {
+    fn hpai_stop(&self) -> Result {
+        self.hpai
+            .stop(|state| self.set_power(&self.hpai, state))
+            .inspect_err(|e| {
                 dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
-                false
-            }
-        }
+            })
     }
 
-    /// A system sleep with the array open: its stream is suspended and
-    /// cannot resume, so stop the firmware's array and give up the
-    /// indicator. Userspace prepares again after the wake and is admitted
-    /// again, once the display has presented the indicator anew. A failed
-    /// stop keeps the indicator until a later stop is confirmed.
-    fn hpai_sleep_stop(&self) {
+    /// After hw_free or sleep, prepare must obtain fresh admission. Keep
+    /// the indicator until the firmware has confirmed the stop.
+    fn hpai_idle(&self) -> Result {
         self.flush_hpai_start();
-        let stopped = self.hpai_stop();
-        self.hpai_gate.release(&self.dev, stopped);
+        let ret = self.hpai_stop();
+        self.hpai_gate.release(&self.dev, ret.is_ok());
+        ret
     }
 }
 
@@ -2186,6 +2178,17 @@ unsafe extern "C" fn mic_pcm_hw_params(
     }
 }
 
+/// ALSA has synchronized DMA and may keep the PCM open indefinitely.
+///
+/// # Safety
+///
+/// Called by ALSA with a live microphone substream.
+unsafe extern "C" fn mic_pcm_hw_free(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: by the caller's contract.
+    let data = unsafe { mic_data(substream) };
+    data.hpai_idle().map_or_else(|e| e.to_errno(), |()| 0)
+}
+
 /// Admission through the display indicator, which may sleep. The DMA start
 /// and the queued firmware run belong to trigger.
 ///
@@ -2196,7 +2199,8 @@ unsafe extern "C" fn mic_pcm_prepare(substream: *mut bindings::snd_pcm_substream
     // SAFETY: by the caller's contract.
     let data = unsafe { mic_data(substream) };
     // A refusal leaves the stream set up; trigger START refuses it.
-    data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
+    data.hpai_gate
+        .admit_at_prepare(&data.dev, || data.hpai_stop().is_ok());
     0
 }
 
@@ -2249,7 +2253,7 @@ static MIC_PCM_OPS: bindings::snd_pcm_ops = bindings::snd_pcm_ops {
     close: Some(mic_pcm_close),
     ioctl: None,
     hw_params: Some(mic_pcm_hw_params),
-    hw_free: None,
+    hw_free: Some(mic_pcm_hw_free),
     prepare: Some(mic_pcm_prepare),
     trigger: Some(mic_pcm_trigger),
     sync_stop: Some(mic_pcm_sync_stop),
@@ -2384,7 +2388,7 @@ impl MicCard {
         if ret < 0 {
             dev_err!(self.data.dev, "unable to suspend the microphone PCM: {}\n", ret);
         }
-        self.data.hpai_sleep_stop();
+        let _ = self.data.hpai_idle();
         if let Some(lpai) = &self.lpai {
             // SAFETY: as for the array's PCM.
             let ret = unsafe { bindings::snd_pcm_suspend_all(self.lpai_pcm) };
@@ -2672,6 +2676,27 @@ module_platform_driver! {
 #[kunit_tests(snd_soc_apple_t8152_aop_audio)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_power_reply_requires_a_confirmed_stop() {
+        let svc = Service::new(0, "test", false);
+        assert_eq!(svc.request(POWER_STATE_PWRD, |_| Err(EIO)), Err(EIO));
+        assert!(!svc.running.load(Relaxed));
+        assert_eq!(svc.stop(|_| Err(EIO)), Err(EIO));
+        assert!(svc.unconfirmed.load(Relaxed));
+        let stopped = svc.stop(|state| {
+            assert_eq!(state, POWER_STATE_PW0);
+            Ok(())
+        });
+        assert_eq!(stopped, Ok(()));
+        assert!(!svc.unconfirmed.load(Relaxed));
+        // Closing after a successful hw_free must not stop twice.
+        assert_eq!(svc.stop(|_| Err(EIO)), Ok(()));
+        assert_eq!(svc.request(POWER_STATE_PWRD, |_| Ok(())), Ok(()));
+        assert!(svc.running.load(Relaxed));
+        assert_eq!(svc.stop(|_| Ok(())), Ok(()));
+        assert!(!svc.running.load(Relaxed));
+    }
 
     const fn frames_ns(frames: u64) -> i64 {
         (frames * NSEC_PER_SEC / SENSE_RATE) as i64
