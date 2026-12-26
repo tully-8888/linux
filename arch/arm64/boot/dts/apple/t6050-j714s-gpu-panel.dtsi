@@ -8,6 +8,12 @@
 
 &dcp {
 	/*
+	 * The same 14.2-inch mini-LED panel takes firmware 27 adaptive sync on
+	 * J614s and J614c, and the J716c mini-LED does on this SoC.
+	 */
+	apple,fw27-vrr-live;
+
+	/*
 	 * The 14.2-inch 3024x1964 mini-LED panel of J314/J414/J514. The OS takes
 	 * the dimensions from the ADT when it has them; this J714s ADT does not.
 	 */
