@@ -4059,7 +4059,8 @@ fn m5_hotspot_temp_mc() -> Option<i32> {
         c"smc-Tg43",
     ];
     shim::zone_temp(c"smc-TCMb").or_else(|| shim::zone_temp(c"macsmc_soc_die")).or_else(|| {
-            DIE_ZONES.iter().filter_map(|z| shim::zone_temp(z)).max().map(|t| t + 6_000)
+            DIE_ZONES.iter().filter_map(|z| shim::zone_temp(z)).max()
+                .map(|t| t + M5ThermalState::GPU_DIE_TO_HOTSPOT_MC)
         })
 }
 
@@ -4115,6 +4116,8 @@ pub(crate) struct M5ThermalState {
     target_offset_mc: i32,
     target_offset_ns: u64,
     was_clamped: bool,
+    /// Heat from outside the GPU kept the governor from engaging at the last step.
+    relieved: bool,
     pub(crate) fans_active: bool,
     pub(crate) fans_profile: Option<M5PowerProfile>,
     last_profile: M5PowerProfile,
@@ -4142,6 +4145,15 @@ impl M5ThermalState {
     const CLAMP_STEP_MC: i32 = 1_000;
     const CLAMP_MAX_MC: i32 = 6_000;
     const CLAMP_RECOVER_NS: u64 = 600_000_000_000;
+    // A GPU that heats the hotspot itself has a die sensor within this of it.
+    const GPU_DIE_TO_HOTSPOT_MC: i32 = 6_000;
+    // The most a hotspot heated from outside the GPU (the CPU) is discounted: the GPU then keeps
+    // its budget up to the target instead of losing it from ENGAGE_BELOW_MC under it. From
+    // RELIEF_END_ABOVE_MC over the target on nothing is discounted, whoever heats the die.
+    const RELIEF_MAX_MC: i32 = 4_000;
+    const RELIEF_END_ABOVE_MC: i32 = 3_000;
+    // The GPU die sensors matter, and are read, only from this far below the target.
+    const GPU_DIE_READ_BELOW_MC: i32 = 10_000;
     const FAN_RELEASE_HYST_MC: i32 = 3_000;
     // Balanced: quiet until target - 10 C, ramp to 80% at target (matching the prior steady-state
     // airflow), and finish ramping to 100% by target + 2 C.
@@ -4162,8 +4174,8 @@ impl M5ThermalState {
             integral_mw: 0, converged_mw: 0, prev_temp_mc: None,
             rise_avg_mc_per_s: Self::RISE_UNKNOWN_MC_PER_S,
             recent_power_mw: [0; Self::POWER_SAMPLES], power_index: 0, last_step_ns: 0,
-            target_offset_mc: 0, target_offset_ns: 0, was_clamped: false, fans_active: false,
-            fans_profile: None, last_profile: M5PowerProfile::Balanced,
+            target_offset_mc: 0, target_offset_ns: 0, was_clamped: false, relieved: false,
+            fans_active: false, fans_profile: None, last_profile: M5PowerProfile::Balanced,
         }
     }
 
@@ -4229,15 +4241,43 @@ impl M5ThermalState {
         (self.ceiling_mw - heating).max(lowest)
     }
 
+    /// How much of the hotspot's temperature the power controller ignores because the GPU is not
+    /// what heats it.
+    ///
+    /// The hotspot is the hottest point of the whole SoC. With the CPU cores there and the GPU
+    /// much cooler, cutting the GPU's power hardly cools it and only starves the GPU; the CPU's
+    /// own thermal zone has to act. The firmware's emergency clamp watches the same hotspot, so
+    /// one clamp (`target_offset_mc`) ends the relief until the target has recovered.
+    fn relief_mc(
+        &self, base_target_mc: i32, temp_mc: i32, gpu_die_mc: Option<i32>, clamped: bool,
+    ) -> i32 {
+        let Some(gpu_die_mc) = gpu_die_mc else { return 0; };
+        if clamped || self.target_offset_mc != 0 {
+            return 0;
+        }
+        let own_mc = gpu_die_mc.saturating_add(Self::GPU_DIE_TO_HOTSPOT_MC);
+        let outside = temp_mc.saturating_sub(own_mc);
+        let room = base_target_mc.saturating_add(Self::RELIEF_END_ABOVE_MC).saturating_sub(temp_mc);
+        outside.min(room).clamp(0, Self::RELIEF_MAX_MC)
+    }
+
+    /// Whether the GPU die temperature can matter at this hotspot temperature.
+    pub(crate) fn wants_gpu_die(target_mc: Option<i32>, temp_mc: Option<i32>) -> bool {
+        target_mc.zip(temp_mc).is_some_and(|(target, temp)| {
+            temp >= target.saturating_sub(Self::GPU_DIE_READ_BELOW_MC)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self, target_mc: Option<i32>, live_budget_mw: u32, fallback_max_mw: u32, power_mw: u32,
-        clamped: bool, cap_mw: u32, profile: M5PowerProfile, temp_mc: Option<i32>, idle: bool,
-        now_ns: u64,
+        clamped: bool, cap_mw: u32, profile: M5PowerProfile, temp_mc: Option<i32>,
+        gpu_die_mc: Option<i32>, idle: bool, now_ns: u64,
     ) -> (Option<u32>, Option<M5FanRequest>) {
         let Some(base_target_mc) = (!idle).then_some(target_mc).flatten() else {
             self.last_step_ns = now_ns;
             self.was_clamped = false;
+            self.relieved = false;
             self.active = false;
             self.prev_temp_mc = None;
             self.recent_power_mw = [0; Self::POWER_SAMPLES];
@@ -4268,7 +4308,7 @@ impl M5ThermalState {
         self.last_step_ns = now_ns;
         let target_floor_mc = base_target_mc.saturating_sub(Self::CLAMP_MAX_MC);
         let max_off = (base_target_mc - target_floor_mc).max(0);
-        if clamped && !self.was_clamped && self.active {
+        if clamped && !self.was_clamped && (self.active || self.relieved) {
             self.target_offset_mc = (self.target_offset_mc + Self::CLAMP_STEP_MC).min(max_off);
             self.target_offset_ns = now_ns;
         } else if !clamped && self.target_offset_mc > 0
@@ -4277,6 +4317,7 @@ impl M5ThermalState {
             self.target_offset_ns = now_ns;
         } else { self.target_offset_mc = self.target_offset_mc.min(max_off); }
         self.was_clamped = clamped;
+        self.relieved = false;
         let target = (base_target_mc - self.target_offset_mc).max(target_floor_mc);
         let fan_start_mc = Self::fan_start_mc(profile, target);
         let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
@@ -4304,9 +4345,14 @@ impl M5ThermalState {
                 self.prev_temp_mc = None;
                 maximum
             }
-            Some(temp) => {
-                let prev = self.prev_temp_mc.replace(temp);
-                let slope_mc_per_s = i64::from(temp - prev.unwrap_or(temp)) * 1000 / dt_ms;
+            Some(hotspot) => {
+                let relief_mc = self.relief_mc(base_target_mc, hotspot, gpu_die_mc, clamped);
+                let temp = hotspot - relief_mc;
+                let engage_mc = target - Self::ENGAGE_BELOW_MC;
+                self.relieved = hotspot >= engage_mc && temp < engage_mc;
+                // The rise is the hotspot's own: a fast one is braked wherever it comes from.
+                let prev = self.prev_temp_mc.replace(hotspot);
+                let slope_mc_per_s = i64::from(hotspot - prev.unwrap_or(hotspot)) * 1000 / dt_ms;
                 self.rise_avg_mc_per_s = if prev.is_some() {
                     self.rise_avg_mc_per_s + (slope_mc_per_s - self.rise_avg_mc_per_s) / 4
                 } else { Self::RISE_UNKNOWN_MC_PER_S };
@@ -4314,12 +4360,15 @@ impl M5ThermalState {
                 let rise_mc_per_s = slope_mc_per_s.max(0);
                 let prop = Self::KP * error_mc / 1000;
                 let ff = Self::KF * rise_mc_per_s / 1000;
-                if !self.active && temp >= target - Self::ENGAGE_BELOW_MC {
+                if !self.active && temp >= engage_mc {
                     self.active = true;
                     let draw_mw = self.recent_power_mw.iter().copied().max().map_or(0, i64::from);
                     self.ceiling_mw = draw_mw.max(Self::CEILING_MIN_MW)
                         .clamp(Self::FLOOR_MW, maximum);
+                    // Heat from outside the GPU is no reason to start below the GPU's draw.
                     let cold_mw = self.cold_integral_mw(draw_mw);
+                    let cold_mw = cold_mw + (self.ceiling_mw - cold_mw) * i64::from(relief_mc)
+                        / i64::from(Self::RELIEF_MAX_MC);
                     self.integral_mw = if self.converged_mw != 0 {
                         self.converged_mw.min(cold_mw)
                     } else { cold_mw };
@@ -10043,10 +10092,12 @@ impl Firmware {
             (0, M5PowerProfile::Balanced)
         };
         let temp_mc = target_mc.and_then(|_| m5_hotspot_temp_mc());
+        let gpu_die_mc = M5ThermalState::wants_gpu_die(target_mc, temp_mc)
+            .then(|| shim::zone_temp(c"macsmc_gpu_die")).flatten();
         let mut st = self.m5_thermal.lock();
         let (pub_budget, fan_req) = st.step(
             target_mc, live_budget, self.spec.max_power_budget, power_mw, clamped, cap_mw, profile,
-            temp_mc, idle, now_ns,
+            temp_mc, gpu_die_mc, idle, now_ns,
         );
         if let Some(budget_mw) = pub_budget { self.publish_m5_power_budget(budget_mw); }
         if let Some(req) = fan_req {
