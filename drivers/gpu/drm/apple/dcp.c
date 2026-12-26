@@ -17198,6 +17198,8 @@ static void dcp_ext_idle_held_resume(struct apple_dcp *dcp)
 	/* Observe future edges before sampling any edges lost in sleep. */
 	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+	/* The hold may have refused a plug, and its HPD stays high: no edge connects it. */
+	dcp_fabric_hdmi_replug(dcp);
 	dcp_fabric_hdmi_converter_idle(dcp);
 }
 

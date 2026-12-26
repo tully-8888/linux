@@ -11,6 +11,7 @@ struct dcp_pmp_dcp_stub_state {
 	unsigned int pmp_assert_calls;
 	int ext_disconnect_ret;
 	unsigned int ext_disconnect_calls;
+	unsigned int idle_wake_calls;
 };
 
 static struct dcp_pmp_dcp_stub_state *dcp_pmp_dcp_cur;
@@ -307,6 +308,39 @@ static void dcp_idle_dark_hold_only_s2idle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_held);
 }
 
+static int dcp_pmp_hpd_high_stub(struct apple_dcp *dcp)
+{
+	return 1;
+}
+
+static int dcp_pmp_idle_wake_stub(struct apple_dcp *dcp)
+{
+	dcp_pmp_dcp_cur->idle_wake_calls++;
+	return -EIO;
+}
+
+/* An HDMI plug that the hold refused leaves HPD high: the resume connects it. */
+static void dcp_idle_dark_s2idle_hdmi_plug_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = dcp_idle_dark_init(test, PM_SUSPEND_TO_IDLE);
+
+	kunit_activate_static_stub(test, dcp_hdmi_hpd_value, dcp_pmp_hpd_high_stub);
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_wake, dcp_pmp_idle_wake_stub);
+
+	KUNIT_ASSERT_EQ(test, dcp_platform_suspend(dcp->dev), 0);
+	KUNIT_ASSERT_TRUE(test, dcp->ext_idle_held);
+
+	/* Only the stub reads this HPD line. */
+	dcp->hdmi_hpd = (struct gpio_desc *)dcp;
+	dcp_fabric_hdmi_replug(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_pmp_dcp_cur->idle_wake_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(dcp));
+
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(dcp->dev), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pmp_dcp_cur->idle_wake_calls, 1U);
+	dcp->hdmi_hpd = NULL;
+}
+
 static struct kunit_case dcp_pmp_cases[] = {
 	KUNIT_CASE(dcp_poweroff_timeout_keeps_pmp_vote_test),
 	KUNIT_CASE(dcp_poweron_and_pm_assert_fail_test),
@@ -315,6 +349,7 @@ static struct kunit_case dcp_pmp_cases[] = {
 	KUNIT_CASE(dcp_retained_external_suspend_error_unwinds_test),
 	KUNIT_CASE(dcp_idle_dark_s2idle_stays_off_test),
 	KUNIT_CASE(dcp_idle_dark_hold_only_s2idle_test),
+	KUNIT_CASE(dcp_idle_dark_s2idle_hdmi_plug_test),
 	{}
 };
 
