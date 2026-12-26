@@ -8,6 +8,7 @@
 		status = "disabled";
 		#thermal-sensor-cells = <1>;
 		apple,soc-die-keys = "Te05", "Tg0f", "Tp01";
+		apple,gpu-die-keys = "Tg0f", "Tg0f", "Tg99", "Tg0";
 
 		/* OF prepends overlay children, so list the last channel first. */
 		die-group-duplicate {
