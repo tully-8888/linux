@@ -120,6 +120,8 @@ struct iomfb_atomic_input {
 	bool primary_shown;
 	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
 	bool primary_only;
+	/* Primary plane is attached with no non-cursor overlays (for BLM settle) */
+	bool blm_planes_ok;
 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
 	struct drm_display_mode mode;
 	struct drm_display_mode phys_mode;

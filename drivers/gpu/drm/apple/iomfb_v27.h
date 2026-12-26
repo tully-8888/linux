@@ -234,6 +234,7 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode,
 			      const struct drm_display_mode *phys_mode,
 			      bool primary_only,
+			      bool blm_planes_ok,
 			      struct drm_framebuffer *primary_fb,
 			      const struct dcp_swap_submit_req_h17p *req);
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
