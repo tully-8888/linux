@@ -563,6 +563,19 @@
  */
 #include "t6050-hwmon-laptop.dtsi"
 
+/*
+ * The M5 Pro's GPU die sensors. Under a CPU load TCMb reaches 100 C while these stay 25 C or more
+ * cooler, so the GPU governor needs them to tell the GPU's heat from the CPU's.
+ */
+&smc_hwmon {
+	apple,gpu-die-keys = "Tg08", "Tg0C", "Tg0O", "Tg0R", "Tg0U", "Tg0X", "Tg0a",
+			     "Tg0d", "Tg0g", "Tg0j", "Tg12", "Tg16", "Tg1I", "Tg1M",
+			     "Tg1Q", "Tg1U", "Tg1Y", "Tg1c", "Tg1k", "Tg1o", "Tg1x",
+			     "Tg29", "Tg2D", "Tg2P", "Tg2T", "Tg2X", "Tg2b", "Tg2f",
+			     "Tg2j", "Tg2n", "Tg2r", "Tg3B", "Tg3F", "Tg3R", "Tg3V",
+			     "Tg3Z", "Tg3d", "Tg3h", "Tg3l", "Tg3t", "Tg3x", "Tg43";
+};
+
 /* The same T6050 camera as J716c (J714sAP ADT); the loader sets the J714s sensor type. */
 #include "t6050-isp.dtsi"
 
