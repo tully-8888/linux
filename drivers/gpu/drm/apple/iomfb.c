@@ -2018,15 +2018,21 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode,
 			      const struct drm_display_mode *phys_mode,
 			      bool primary_only,
+			      bool blm_planes_ok,
 			      struct drm_framebuffer *primary_fb,
 			      const struct dcp_swap_submit_req_h17p *req)
 {
 	bool single_surface = primary_only;
+	bool blm_surface_ok = blm_planes_ok;
 	unsigned int l;
 
-	for (l = 1; single_surface && l < SWAP_SURFACES; l++)
-		if (!req->surf_null[l])
-			single_surface = false;
+	for (l = 1; (single_surface || blm_surface_ok) && l < SWAP_SURFACES; l++) {
+		if (req->surf_null[l])
+			continue;
+		single_surface = false;
+		if (!dcp->cursor_has_surf || l != dcp->cursor_surf)
+			blm_surface_ok = false;
+	}
 
 	if (dcp_v27_idle_cache_supported(dcp)) {
 		if (!single_surface) {
@@ -2049,7 +2055,7 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 		}
 	}
 	if (dcp_v27_blm_settle_supported(dcp)) {
-		if (!single_surface) {
+		if (!blm_surface_ok) {
 			iomfb_v27_blm_on_present(dcp, NULL, 0,
 						 &req->surf[0].base,
 						 &req->swap.src_rect[0],
@@ -8279,6 +8285,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	struct drm_plane *plane;
 	bool detached = false;
 	unsigned int slot;
+	u32 blm_mask;
 	int index;
 
 	memset(in, 0, sizeof(*in));
@@ -8312,8 +8319,14 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	}
 	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
 	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
+	blm_mask = crtc->primary ? drm_plane_mask(crtc->primary) : 0;
+	if (crtc->cursor)
+		blm_mask |= drm_plane_mask(crtc->cursor);
 	in->primary_only = crtc->primary &&
 			   !(crtc_state->plane_mask & ~drm_plane_mask(crtc->primary));
+	in->blm_planes_ok = crtc->primary &&
+			    (crtc_state->plane_mask & drm_plane_mask(crtc->primary)) &&
+			    !(crtc_state->plane_mask & ~blm_mask);
 
 	drm_mode_copy(&in->mode, &crtc_state->mode);
 	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));

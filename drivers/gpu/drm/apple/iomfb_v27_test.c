@@ -3318,7 +3318,7 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	req->surf_null[0] = 0;
 
 	/* Single primary plane arms both idle cache and BLM settle. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, true, fb, req);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
 	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
@@ -3327,8 +3327,57 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
-	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, fb, req);
+	/* Primary plus hardware cursor disarms idle cache but keeps BLM settle active. */
+	dcp->cursor_has_surf = true;
+	dcp->cursor_surf = 1;
+	req->surf_null[1] = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_fb, fb);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+
+	/* Cursor-only commit kicks BLM settle without disarming the standing primary fb. */
+	{
+		u64 gen_before = dcp->v27_idle_gen;
+
+		dcp->v27_blm_rem = 3;
+		req->swap.swap_enabled = BIT(1);
+		req->surf_null[0] = 1;
+		iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode,
+					 false, true, NULL, req);
+		KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+		KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_fb, fb);
+		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+		KUNIT_EXPECT_GT(test, dcp->v27_idle_gen, gen_before);
+	}
+	req->swap.swap_enabled = BIT(0);
+	req->surf_null[0] = 0;
+
+	/* Non-cursor surface on slot 1 disarms both idle cache and BLM settle. */
+	dcp->cursor_has_surf = false;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, true, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+	req->surf_null[1] = 1;
+
+	/* Multi-plane overlay state (blm_planes_ok == false) disarms both. */
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, true, fb, req);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, false, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
@@ -3337,14 +3386,14 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
 
 	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, true, fb, req);
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	iomfb_v27_blm_on_displayed(dcp);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
 	req->surf_null[2] = 0;
-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, true, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
