@@ -10,6 +10,7 @@
 #include <linux/apple-centauri.h>
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/random.h>
 #include <linux/sizes.h>
@@ -100,6 +101,7 @@ struct cen_bt {
 	/* Host quiesced for sleep; arena ownership is tracked independently. */
 	bool asleep;
 	bool transport_paused, transport_sleep_sent, pme_armed;
+	bool rpm_enabled, rpm_probe_put, rpm_open_held, rpm_quiesce_held;
 	int suspend_error;
 	u8 native_startup_steps;
 	bool connection_command_supported, connection_status_pending;
@@ -1027,11 +1029,27 @@ static void cen_fault_work(struct work_struct *work)
 static int cen_hci_open(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
+	bool got_rpm = false;
+	int ret;
 
+	if (READ_ONCE(bt->rpm_enabled)) {
+		ret = pm_runtime_resume_and_get(&bt->pdev->dev);
+		if (ret < 0)
+			return ret;
+		got_rpm = true;
+	}
 	mutex_lock(&bt->lock);
 	if (bt->quiescing || !bt->arena || bt->faulted) {
 		mutex_unlock(&bt->lock);
+		if (got_rpm)
+			pm_runtime_put_autosuspend(&bt->pdev->dev);
 		return -ENETDOWN;
+	}
+	if (got_rpm) {
+		if (bt->rpm_open_held)
+			pm_runtime_put_noidle(&bt->pdev->dev);
+		else
+			bt->rpm_open_held = true;
 	}
 	bt->running = true;
 	schedule_work(&bt->io_work);
@@ -1057,9 +1075,12 @@ static bool cen_hci_wakeup(struct hci_dev *hdev)
 static int cen_hci_close(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
+	bool put_rpm;
 
 	mutex_lock(&bt->lock);
 	bt->running = false;
+	put_rpm = bt->rpm_open_held;
+	bt->rpm_open_held = false;
 	cen_hrb_clear(bt);
 	mutex_unlock(&bt->lock);
 	cancel_work_sync(&bt->io_work);
@@ -1068,6 +1089,10 @@ static int cen_hci_close(struct hci_dev *hdev)
 	skb_queue_purge(&bt->le_txq);
 	skb_queue_purge(&bt->sco_txq);
 	skb_queue_purge(&bt->iso_txq);
+	if (put_rpm) {
+		pm_runtime_mark_last_busy(&bt->pdev->dev);
+		pm_runtime_put_autosuspend(&bt->pdev->dev);
+	}
 	return 0;
 }
 
@@ -1422,6 +1447,19 @@ static int cen_quiesce(void *data)
 
 	if (bt->host_quiesced)
 		return 0;
+	if (READ_ONCE(bt->rpm_enabled) && !bt->rpm_quiesce_held) {
+		int rpm_ret = pm_runtime_resume_and_get(&bt->pdev->dev);
+
+		if (rpm_ret < 0) {
+			dev_warn(&bt->pdev->dev,
+				 "Beta runtime resume failed during teardown (%d)\n",
+				 rpm_ret);
+			bt->transport_sleep_sent = false;
+			wake_ret = rpm_ret;
+		} else {
+			bt->rpm_quiesce_held = true;
+		}
+	}
 	if (bt->transport_sleep_sent) {
 		bt->transport_sleep_sent = false;
 		wake_ret = cen_transport_state(bt, false);
@@ -1539,6 +1577,32 @@ static int cen_stop(struct cen_bt *bt)
 	return cen_release(bt);
 }
 
+static void cen_rpm_disable(struct cen_bt *bt)
+{
+	struct device *dev = &bt->pdev->dev;
+
+	if (!READ_ONCE(bt->rpm_enabled))
+		return;
+	pm_runtime_forbid(dev);
+	pm_runtime_dont_use_autosuspend(dev);
+	if (bt->rpm_probe_put) {
+		pm_runtime_get_noresume(dev);
+		bt->rpm_probe_put = false;
+	}
+	if (bt->rpm_quiesce_held) {
+		pm_runtime_put_noidle(dev);
+		bt->rpm_quiesce_held = false;
+	}
+	mutex_lock(&bt->lock);
+	if (bt->rpm_open_held) {
+		bt->rpm_open_held = false;
+		pm_runtime_put_noidle(dev);
+	}
+	mutex_unlock(&bt->lock);
+	WRITE_ONCE(bt->rpm_enabled, false);
+	pci_d3cold_enable(bt->pdev);
+}
+
 static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct cen_bt *bt;
@@ -1639,14 +1703,24 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN);
 	SET_HCIDEV_DEV(hdev, &pdev->dev);
 	hci_set_drvdata(hdev, bt);
+	pci_d3cold_disable(pdev);
+	dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_NO_DIRECT_COMPLETE);
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
+	pm_runtime_use_autosuspend(&pdev->dev);
+	pm_runtime_allow(&pdev->dev);
+	WRITE_ONCE(bt->rpm_enabled, true);
 	ret = hci_register_dev(hdev);
 	if (ret < 0)
 		goto stop;
 	bt->hci_registered = true;
+	bt->rpm_probe_put = true;
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 	return 0;
 stop:
 	if (cen_stop(bt))
 		apple_centauri_sleep_recovery_needed(pdev, ret);
+	cen_rpm_disable(bt);
 	if (bt->sleep_registered) {
 		/* Transfer any retained tuple before devm destroys this binding. */
 		apple_centauri_sleep_unregister(pdev);
@@ -1666,6 +1740,7 @@ static void cen_remove(struct pci_dev *pdev)
 	ret = cen_stop(bt);
 	if (ret)
 		apple_centauri_sleep_recovery_needed(pdev, bt->suspend_error ?: ret);
+	cen_rpm_disable(bt);
 	if (bt->sleep_registered) {
 		/*
 		 * The independent owner takes any unreleased tuple and its explicit
@@ -1923,9 +1998,61 @@ static int cen_resume(struct device *dev)
 	return 0;
 }
 
+static int cen_runtime_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct cen_bt *bt = pci_get_drvdata(pdev);
+	int ret, wake_ret;
+
+	if (!bt)
+		return -EBUSY;
+	mutex_lock(&bt->lock);
+	if (bt->asleep || bt->quiescing || bt->faulted || bt->running) {
+		mutex_unlock(&bt->lock);
+		return -EBUSY;
+	}
+	mutex_unlock(&bt->lock);
+	if (!cen_host_sleep_ready(bt))
+		return -EBUSY;
+	ret = cen_host_sleep(bt);
+	if (ret) {
+		dev_warn(dev, "Beta ACIPC runtime sleep failed (%d)\n", ret);
+		wake_ret = cen_host_wake(bt);
+		if (wake_ret) {
+			apple_centauri_sleep_recovery_needed(pdev, wake_ret);
+			return wake_ret;
+		}
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static int cen_runtime_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct cen_bt *bt = pci_get_drvdata(pdev);
+	int ret;
+
+	if (!bt || bt->asleep)
+		return 0;
+	pci_set_master(pdev);
+	if (!bt->transport_sleep_sent)
+		return 0;
+	ret = cen_host_wake(bt);
+	if (ret) {
+		dev_err(dev,
+			"Beta ACIPC runtime wake failed (%d); scheduling warm-reset recovery\n",
+			ret);
+		apple_centauri_sleep_recovery_needed(pdev, ret);
+		return ret;
+	}
+	return 0;
+}
+
 static const struct dev_pm_ops cen_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(cen_suspend, cen_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(cen_suspend_noirq, cen_resume_noirq)
+	RUNTIME_PM_OPS(cen_runtime_suspend, cen_runtime_resume, NULL)
 };
 
 static const struct pci_device_id cen_ids[] = {
@@ -1940,7 +2067,7 @@ static struct pci_driver cen_driver = {
 	.probe = cen_probe,
 	.remove = cen_remove,
 	.driver = {
-		.pm = pm_sleep_ptr(&cen_pm_ops),
+		.pm = pm_ptr(&cen_pm_ops),
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
