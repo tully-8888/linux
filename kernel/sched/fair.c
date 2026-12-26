@@ -14642,6 +14642,29 @@ static bool nohz_idle_cpu_has_more_capacity(struct rq *rq,
 }
 
 /*
+ * Whether a tickless idle CPU in @sd or an ancestor domain has greater
+ * capacity than @rq, matching the capacity_greater() gate in
+ * update_sg_lb_stats() and update_sd_pick_busiest(). When all higher-capacity
+ * CPUs are already busy (or throttled to @rq's capacity), kicking the ILB only
+ * wakes a lower-capacity idle CPU that cannot pull the misfit task.
+ */
+static bool nohz_idle_cpu_fits_misfit(struct rq *rq, struct sched_domain *sd)
+{
+	unsigned long capacity = rq->cpu_capacity;
+	int cpu;
+
+	while (sd->parent)
+		sd = sd->parent;
+
+	for_each_cpu_and(cpu, sched_domain_span(sd), nohz.idle_cpus_mask) {
+		if (capacity_greater(capacity_of(cpu), capacity))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * Current decision point for kicking the idle load balancer in the presence
  * of idle CPUs in the system.
  */
@@ -14727,7 +14750,8 @@ static void nohz_balancer_kick(struct rq *rq)
 		 * When ASYM_CPUCAPACITY; see if there's a higher capacity CPU
 		 * to run the misfit task on.
 		 */
-		if (check_misfit_status(rq))
+		if (check_misfit_status(rq) &&
+		    nohz_idle_cpu_fits_misfit(rq, sd))
 			flags |= NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
 
 		/*
