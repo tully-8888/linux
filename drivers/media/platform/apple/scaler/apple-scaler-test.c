@@ -1223,8 +1223,9 @@ static void asc_test_msr23_scale(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x94), 1 << 21);	/* its inverse */
 	/* horizontal step */
 	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x40c), 2 << 22);
-	/* no initial phase when downscaling */
-	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x84), 0);
+	/* The first 2:1 sample is midway between input pixels 0 and 1. */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x84), BIT(21));
+	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x404), BIT(21));
 	KUNIT_EXPECT_GE(test, out.nc0, 43);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0xec), out.nc1 << 16 | out.nc0);
 
@@ -1241,6 +1242,16 @@ static void asc_test_msr23_scale(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x8c), BIT(22));
 	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x40c), 2 << 22);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x84), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x404), BIT(21));
+
+	/* 4:1 uses a 1.5 pixel offset, halved for subsampled chroma. */
+	memset(img, 0, MSR23_IMG_LEN);
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 3840, 2160, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 960, 540, 1, 1);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x84), 3 << 21);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, 0x9080 + 0x88), 3 << 20);
 }
 
 /* What the builder does not cover. */

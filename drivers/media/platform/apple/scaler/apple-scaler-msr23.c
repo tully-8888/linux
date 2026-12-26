@@ -538,7 +538,7 @@ static void msr23_sharpen(const struct msr23_filter *f, unsigned int sharp,
 /*
  * One axis of the scaler (block 8: the vertical half at +0x80, the
  * horizontal half at +0x400): step and inverse in Q22 (the vertical half at
- * 20-bit precision), initial phase when upscaling, de-ringing, and the filter
+ * 20-bit precision), centre-aligned initial phase, de-ringing, and the filter
  * of the first bin whose ratio is at least the step, sharpened when the axis
  * is scaled and the job asks for it.
  * A Y'CbCr source at 1:1 runs no filter.
@@ -553,7 +553,11 @@ static int msr23_axis(u32 *img, u32 src, u32 dst, bool horizontal, bool yuv_src,
 	bool scaled = src != dst;
 
 	W(img, b, yuv_src ? 2 : 0);
-	if (step < BIT(22)) {
+	if (scaled) {
+		/* Centre each output sample in its source footprint. The first
+		 * centre is (step - 1) / 2 source pixels from the first input
+		 * centre, in signed 24-bit Q22 at every supported ratio.
+		 */
 		s32 init = ((s32)step - (s32)BIT(22)) >> 1;
 
 		W(img, b + 0x4, init & 0xffffff);
@@ -1195,10 +1199,12 @@ tpl_done:
 }
 
 /**
- * msr23_build - the register image of a job
+ * msr23_build_cached - the register image of a job
  * @job: the conversion
  * @img: MSR23_IMG_LEN bytes, zeroed by the caller
  * @out: NC sizes and plane counts
+ * @fg_cache: optional cache of film grain templates and lookup tables
+ * @fg_scratch: optional workspace for building film grain templates
  *
  * The pointers and the frame id are left zero: the caller writes them
  * (MSR23_PTR_*, MSR23_FRAME_ID).
