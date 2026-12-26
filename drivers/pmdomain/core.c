@@ -1009,6 +1009,21 @@ static bool genpd_must_defer(struct generic_pm_domain *genpd, bool one_dev_probi
 	return false;
 }
 
+/*
+ * Two devices may finish their suspend callbacks under the domain lock
+ * before either publishes RPM_SUSPENDED. Count a device stopped by genpd
+ * in that window too, or both callbacks can leave the domain on.
+ */
+static bool genpd_dev_suspended(struct device *dev)
+{
+	/* Pairs with rpm_suspend() publishing RPM_SUSPENDED. */
+	if (smp_load_acquire(&dev->power.domain_suspended) &&
+	    READ_ONCE(dev->power.runtime_status) == RPM_SUSPENDING)
+		return pm_runtime_enabled(dev);
+
+	return pm_runtime_suspended(dev);
+}
+
 /**
  * genpd_power_off - Remove power from a given PM domain.
  * @genpd: PM domain to power down.
@@ -1016,6 +1031,7 @@ static bool genpd_must_defer(struct generic_pm_domain *genpd, bool one_dev_probi
  * RPM status of the related device is in an intermediate state, not yet turned
  * into RPM_SUSPENDED. This means genpd_power_off() must allow one device to not
  * be RPM_SUSPENDED, while it tries to power off the PM domain.
+ * @one_dev_probing: Allow the calling device to be the last unbound consumer.
  * @depth: nesting count for lockdep.
  *
  * If all of the @genpd's devices have been suspended and all of its subdomains
@@ -1058,8 +1074,8 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 		 * Do not allow PM domain to be powered off, when an IRQ safe
 		 * device is part of a non-IRQ safe domain.
 		 */
-		if (!pm_runtime_suspended(pdd->dev) ||
-			irq_safe_dev_in_sleep_domain(pdd->dev, genpd))
+		if (!genpd_dev_suspended(pdd->dev) ||
+		    irq_safe_dev_in_sleep_domain(pdd->dev, genpd))
 			not_suspended++;
 
 		/* The device may need its PM domain to stay powered on. */
@@ -1415,6 +1431,9 @@ static int genpd_runtime_suspend(struct device *dev)
 	genpd_lock(genpd);
 	genpd_power_off(genpd, true, probing, 0);
 	gpd_data->rpm_pstate = genpd_drop_performance_state(dev);
+	/* Make the stop visible to the next device before dropping the lock. */
+	if (runtime_pm && dev->power.runtime_status == RPM_SUSPENDING)
+		WRITE_ONCE(dev->power.domain_suspended, true);
 	genpd_unlock(genpd);
 
 	return 0;
