@@ -20593,14 +20593,17 @@ mod tests {
         t += GAP;
         eqs!(held(&mut p, &mut t, 1, MS, MS / 10) => MS / 10);
 
-        /* A host that waits for its compute work keeps the hold for the next round. */
-        for (gap, waits, ends) in
-            [(8, 1, false), (8, 2, false), (8, 2, false), (5, 2, false), (8, 2, true)]
-        {
-            t += gap * MS;
+        /* A fresh compute wait restarts the full effort hold, even over light frames. */
+        for waits in [1, 2] {
+            t += 8 * MS;
             p.note_kick(t);
             t += MS;
-            eqs!(p.note_drain(t, waits) => ends);
+            checks!(!p.note_drain(t, waits));
+        }
+        let expiry = t + power::EFFORT_IDLE_HOLD_NS;
+        for (now, ends) in [(t + 9 * MS, false), (expiry - 1, false), (expiry, true)] {
+            p.note_kick(now);
+            eqs!(p.note_drain(now, 2) => ends);
         }
     }
 
