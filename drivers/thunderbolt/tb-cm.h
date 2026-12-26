@@ -103,6 +103,7 @@ void tb_disconnect_and_release_dp(struct tb *tb);
 void __tb_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
 				   int transmit_path, int transmit_ring,
 				   int receive_path, int receive_ring);
+int tb_enable_clx(struct tb_switch *sw);
 void tb_restore_children(struct tb_switch *sw);
 void tb_resume_cleanup(struct tb *tb);
 void tb_restore_dp_resources(struct tb_switch *sw);

@@ -179,7 +179,7 @@ static void tb_discover_dp_resources(struct tb *tb)
 }
 
 /* Enables CL states up to host router */
-static int tb_enable_clx(struct tb_switch *sw)
+int tb_enable_clx(struct tb_switch *sw)
 {
 	struct tb_cm *tcm = tb_priv(sw->tb);
 	unsigned int clx = TB_CL0S | TB_CL1;
