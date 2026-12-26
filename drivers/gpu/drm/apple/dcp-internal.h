@@ -3189,6 +3189,7 @@ void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp);
 int dcp_s2r_pm_register(struct apple_dcp *dcp);
 bool dcp_ext_idle_capable(struct apple_dcp *dcp);
 bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp);
+bool dcp_v27_ext_idle_dark_locked(struct apple_dcp *dcp);
 bool dcp_v27_ext_idle_dark(struct apple_dcp *dcp);
 int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark);
 

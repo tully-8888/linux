@@ -13832,7 +13832,7 @@ bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp)
 	return dcp_ext_idle_failed_dark_locked(dcp);
 }
 
-static bool dcp_v27_ext_idle_dark_locked(struct apple_dcp *dcp)
+bool dcp_v27_ext_idle_dark_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->ext_idle_lock);
 	return dcp->hw.external_processor &&
