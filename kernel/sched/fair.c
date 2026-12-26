@@ -14611,6 +14611,37 @@ static void kick_ilb(unsigned int flags)
 }
 
 /*
+ * Whether a tickless idle CPU in a non-asymmetric domain could take the CFS
+ * task of @rq, which has reduced capacity: update_sg_lb_stats() only flags
+ * sched_reduced_capacity() on domains without SD_ASYM_CPUCAPACITY (asymmetric
+ * domains handle capacity upgrades via misfit_task_load below), and
+ * need_active_balance() moves that task only to a CPU with more capacity by
+ * imbalance_pct. A cpufreq limit on every CPU (a power profile) reduces all
+ * capacities in a symmetric domain alike, so no idle CPU qualifies and kicking
+ * the ILB only wakes an idle CPU.
+ */
+static bool nohz_idle_cpu_has_more_capacity(struct rq *rq,
+					    struct sched_domain *sd)
+{
+	unsigned long capacity = rq->cpu_capacity;
+	int cpu;
+
+	for (; sd; sd = sd->parent) {
+		if (sd->flags & SD_ASYM_CPUCAPACITY)
+			break;
+		if (!check_cpu_capacity(rq, sd))
+			continue;
+
+		for_each_cpu_and(cpu, sched_domain_span(sd), nohz.idle_cpus_mask) {
+			if (capacity * sd->imbalance_pct < capacity_of(cpu) * 100)
+				return true;
+		}
+	}
+
+	return false;
+}
+
+/*
  * Current decision point for kicking the idle load balancer in the presence
  * of idle CPUs in the system.
  */
@@ -14665,7 +14696,8 @@ static void nohz_balancer_kick(struct rq *rq)
 		 * If there's a runnable CFS task and the current CPU has reduced
 		 * capacity, kick the ILB to see if there's a better CPU to run on:
 		 */
-		if (rq->cfs.h_nr_runnable >= 1 && check_cpu_capacity(rq, sd)) {
+		if (rq->cfs.h_nr_runnable >= 1 && check_cpu_capacity(rq, sd) &&
+		    nohz_idle_cpu_has_more_capacity(rq, sd)) {
 			flags |= NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
 			goto out;
 		}
