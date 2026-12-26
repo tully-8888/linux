@@ -658,6 +658,9 @@ static struct centauri_t6050_wifi *ring_test_alloc(struct kunit *test)
 	spin_lock_init(&wifi->data_rx_lock);
 	spin_lock_init(&wifi->data_tx_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
+	INIT_WORK(&wifi->link_work, s2idle_test_work);
+	/* Recent for as long as any test runs, on a slow machine too. */
+	wifi->stage_checked_at = jiffies + 60 * HZ;
 	return wifi;
 }
 
@@ -984,6 +987,98 @@ static void data_tx_bad_completion_skipped_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_packets, 1);
 }
 
+/* Run the data paths of @wifi once. -> how often the link worker was woken. */
+static int stage_test_run(struct centauri_t6050_wifi *wifi)
+{
+	atomic_set(&s2idle_test_work_runs, 0);
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_run(wifi, false, NULL);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	rx_test_collect(wifi, 64, NULL);
+	flush_work(&wifi->link_work);
+	return atomic_read(&s2idle_test_work_runs);
+}
+
+/* The data paths leave the stage to the link worker, and wake it when due. */
+static void data_stage_due_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+
+	wifi->data_rings_open = BIT(4) | BIT(5);
+	wifi->data_tx_busy[0] = true;
+	wifi->data_tx_submitted = 1;
+	tx_test_completion(wifi, 0, 1, 0);
+	index_write(wifi, 0, 192, 1);
+
+	/* Nothing on the data paths reads the stage: they do not see this. */
+	writel(3, wifi->a.bar + 8);
+	KUNIT_EXPECT_EQ(test, stage_test_run(wifi), 0);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 1);
+
+	/* The last check is too old: wake the worker, and go on meanwhile. */
+	wifi->stage_checked_at = jiffies - DATA_STAGE_INTERVAL - 1;
+	wifi->data_tx_busy[1] = true;
+	wifi->data_tx_submitted = 2;
+	tx_test_completion(wifi, 1, 2, 0);
+	index_write(wifi, 0, 192, 2);
+	KUNIT_EXPECT_GE(test, stage_test_run(wifi), 1);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 2);
+
+	/* Not for a reported fault, nor once the transport is closed. */
+	wifi->command_failed = true;
+	KUNIT_EXPECT_EQ(test, stage_test_run(wifi), 0);
+	wifi->command_failed = false;
+	wifi->transport_paused = true;
+	KUNIT_EXPECT_EQ(test, stage_test_run(wifi), 0);
+}
+
+/* Poll @wifi once. -> how often the link worker was woken. */
+static int stage_test_poll(struct centauri_t6050_wifi *wifi)
+{
+	atomic_set(&s2idle_test_work_runs, 0);
+	local_bh_disable();
+	napi_schedule(&wifi->rx_napi);
+	local_bh_enable();
+	napi_synchronize(&wifi->rx_napi);
+	flush_work(&wifi->link_work);
+	return atomic_read(&s2idle_test_work_runs);
+}
+
+/* A poll that finds no data looks at the stage itself; one that does, not. */
+static void data_stage_empty_poll_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+
+	wifi->data_rings_open = BIT(4) | BIT(5);
+	index_write(wifi, 3, 12, DATA_RX_SLOTS - 1);
+	index_write(wifi, 1, 12, 4);
+	netif_napi_add(wifi->netdev, &wifi->rx_napi, rx_poll);
+	napi_enable(&wifi->rx_napi);
+
+	KUNIT_EXPECT_EQ(test, stage_test_poll(wifi), 0);
+	writel(3, wifi->a.bar + 8);
+	KUNIT_EXPECT_EQ(test, stage_test_poll(wifi), 1);
+
+	/* A received frame, then a completion. */
+	rx_test_completion(wifi, 0, 12, 1, 0);
+	index_write(wifi, 0, 207, 1);
+	KUNIT_EXPECT_EQ(test, stage_test_poll(wifi), 0);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_received, 1);
+	wifi->data_tx_busy[0] = true;
+	wifi->data_tx_submitted = 1;
+	tx_test_completion(wifi, 0, 1, 0);
+	index_write(wifi, 0, 192, 1);
+	KUNIT_EXPECT_EQ(test, stage_test_poll(wifi), 0);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 1);
+
+	/* A paused transport may sleep: its registers are left alone. */
+	wifi->data_paused = true;
+	KUNIT_EXPECT_EQ(test, stage_test_poll(wifi), 0);
+
+	napi_disable(&wifi->rx_napi);
+	netif_napi_del(&wifi->rx_napi);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),
@@ -1004,6 +1099,8 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(link_channel_test),
 	KUNIT_CASE(data_rx_bad_completion_skipped_test),
 	KUNIT_CASE(data_tx_bad_completion_skipped_test),
+	KUNIT_CASE(data_stage_due_test),
+	KUNIT_CASE(data_stage_empty_poll_test),
 	KUNIT_CASE(s2idle_resume_kick_test),
 	KUNIT_CASE(set_mac_state_test),
 	{}

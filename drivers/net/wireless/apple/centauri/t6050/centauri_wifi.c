@@ -55,6 +55,11 @@
  */
 #define DATA_TX_VECTOR 3
 #define DATA_RX_VECTOR 8
+/*
+ * How old the link worker's last look at Alpha's stage may be while data
+ * moves. Beacon reports run that worker about ten times a second.
+ */
+#define DATA_STAGE_INTERVAL (HZ / 4)
 
 static_assert(DATA_TX_BUFFER >=
 	      CEN_ALPHA_SCRATCH_OFFSET + CEN_ALPHA_SCRATCH_SIZE);
@@ -186,6 +191,8 @@ struct centauri_t6050_wifi {
 	u32 data_tx_coalesced, data_tx_bad;
 	u32 data_tx_capped, data_tx_cap_bypassed;
 	unsigned long data_tx_completed_at;
+	/* When the link worker last saw Alpha run (see data_ready()). */
+	unsigned long stage_checked_at;
 	s8 station_signal;
 	bool station_signal_valid;
 	/* From the same report as the signal; no chan if it names none. */
@@ -656,9 +663,14 @@ static bool data_rx_frame(const u8 *packet, unsigned int capacity,
 /*
  * Whether a data path may touch the rings of @bit in data_rings_open: the
  * transport is up and nothing is taking it down. Called with the ring's data
- * lock held, so that data_quiesce() waits for the caller. A data interrupt
- * does not wake the link worker, so when the firmware has stopped while
- * nothing took the transport down, wake it here to report the fault.
+ * lock held, so that data_quiesce() waits for the caller.
+ *
+ * This runs for every frame sent, so it does not read Alpha's stage: the read
+ * holds the CPU until the PCIe link has left its low-power state, tens of
+ * microseconds. A data interrupt does not wake the link worker, so wake it
+ * here when it has not checked the stage for a while; it reports the fault if
+ * the firmware has stopped. Until then a frame only goes to a ring in host
+ * memory that nobody reads.
  */
 static bool data_ready(struct centauri_t6050_wifi *wifi, unsigned int bit)
 {
@@ -667,11 +679,24 @@ static bool data_ready(struct centauri_t6050_wifi *wifi, unsigned int bit)
 	    READ_ONCE(wifi->host_sleep_sent) ||
 	    !(READ_ONCE(wifi->data_rings_open) & BIT(bit)))
 		return false;
-	if (readl(wifi->a.bar + 8) == 2)
-		return true;
-	if (!READ_ONCE(wifi->command_failed))
+	if (time_after(jiffies, READ_ONCE(wifi->stage_checked_at) +
+				DATA_STAGE_INTERVAL) &&
+	    !READ_ONCE(wifi->command_failed))
 		schedule_work(&wifi->link_work);
-	return false;
+	return true;
+}
+
+/*
+ * An interrupt that brought no data may be the firmware's last one: read the
+ * stage now, and leave the report to the link worker. The caller holds
+ * data_rx_lock, so that data_quiesce() waits for the read.
+ */
+static void data_stage_check(struct centauri_t6050_wifi *wifi)
+{
+	lockdep_assert_held(&wifi->data_rx_lock);
+	if (data_ready(wifi, 4) && !READ_ONCE(wifi->command_failed) &&
+	    readl(wifi->a.bar + 8) != 2)
+		schedule_work(&wifi->link_work);
 }
 
 static void ps_note(struct centauri_t6050_wifi *wifi,
@@ -843,7 +868,7 @@ static bool data_tx_open(struct centauri_t6050_wifi *wifi)
 
 /*
  * Ring the TX doorbell if a ring moved since the last one. Caller holds
- * data_tx_lock and has seen the transport take it (data_ready()).
+ * data_tx_lock and has seen the transport open (data_ready()).
  */
 static void data_tx_ring(struct centauri_t6050_wifi *wifi)
 {
@@ -922,9 +947,10 @@ static void data_tx_complete(struct centauri_t6050_wifi *wifi, const u8 *entry)
  * Reap the TX completions, then post the queued frames that fit. With @defer
  * the doorbell waits for the next run, which the stack promises when it says
  * more frames follow (netdev_xmit_more()). Caller holds data_tx_lock. Every
- * step is a memory or MMIO access; nothing here sleeps.
+ * step is a memory access or a posted MMIO write; nothing here sleeps. Returns
+ * whether there was a completion to take.
  */
-static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
+static bool data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 			bool *drained)
 {
 	u16 head, tail, post;
@@ -935,12 +961,12 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 		*drained = false;
 	lockdep_assert_held(&wifi->data_tx_lock);
 	if (READ_ONCE(wifi->command_failed) || !data_ready(wifi, 5))
-		return;
+		return false;
 	head = index_read(wifi, 0, 192);
 	tail = index_read(wifi, 2, 192);
 	post = index_read(wifi, 3, 25);
 	if (head >= 2048 || tail >= 2048 || post >= DATA_TX_SLOTS)
-		return;
+		return false;
 	dma_rmb();
 	while (tail != head && budget--) {
 		u8 *entry = wifi->a.window + 0x200000 + tail * 32;
@@ -1022,6 +1048,7 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 	if (data_tx_open(wifi) &&
 	    skb_queue_len(&wifi->data_tx_queue) < DATA_TX_QUEUE_LIMIT)
 		netif_wake_queue(wifi->netdev);
+	return completed;
 }
 
 /*
@@ -1127,7 +1154,7 @@ static int rx_poll(struct napi_struct *napi, int budget)
 		container_of(napi, struct centauri_t6050_wifi, rx_napi);
 	struct sk_buff_head frames;
 	struct sk_buff *skb;
-	bool rx_drained = false, tx_drained = false;
+	bool rx_drained = false, tx_drained = false, completed;
 	int done;
 
 	/*
@@ -1143,12 +1170,14 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	}
 	/* NAPI runs with bottom halves off: the plain lock calls suffice. */
 	spin_lock(&wifi->data_tx_lock);
-	data_tx_run(wifi, false, &tx_drained);
+	completed = data_tx_run(wifi, false, &tx_drained);
 	spin_unlock(&wifi->data_tx_lock);
 
 	__skb_queue_head_init(&frames);
 	spin_lock(&wifi->data_rx_lock);
 	done = data_rx_collect(wifi, napi, budget, &frames, &rx_drained);
+	if (!done && !completed)
+		data_stage_check(wifi);
 	spin_unlock(&wifi->data_rx_lock);
 	/*
 	 * Outside the lock: a frame's delivery may transmit (a TCP ACK), which
@@ -3254,12 +3283,13 @@ static void link_worker(struct work_struct *work)
 	}
 	was_connected = wifi->connected;
 	/*
-	 * Drain only while Alpha runs: with the firmware stopped, the data
-	 * paths in drain() find it so (data_ready()) and wake this worker
-	 * again, without end while no fault closes the transport.
+	 * Drain only while Alpha runs, and note the check first: with an old
+	 * one the data paths in drain() wake this worker again (data_ready()),
+	 * without end while no fault closes the transport.
 	 */
 	stage = readl(wifi->a.bar + 8);
 	if (stage == 2) {
+		WRITE_ONCE(wifi->stage_checked_at, jiffies);
 		drain(wifi);
 		wifi->stage_fault_logged = false;
 	} else if (!READ_ONCE(wifi->stopping) && !wifi->host_sleep_sent &&
