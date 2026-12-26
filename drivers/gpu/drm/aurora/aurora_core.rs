@@ -21631,7 +21631,7 @@ mod tests {
                      idle: bool,
                      now: u64| {
             let (bud, req) = st.step(
-                TARGET, MAX_MW, MAX_MW, 70_000, clamped, 0, profile, temp, idle, now,
+                TARGET, MAX_MW, MAX_MW, 70_000, clamped, 0, profile, temp, None, idle, now,
             );
             if let Some(r) = req {
                 st.fans_active = r.permille != 0;
@@ -21779,7 +21779,7 @@ mod tests {
                 let power = if i % 8 == 0 { peak } else { low };
                 first = st.step(
                     Some(100_000), MAX_MW, MAX_MW, power, false, 0, Performance,
-                    Some(96_000 - (30 - i) * rise), false, (i as u64 + 1) * T,
+                    Some(96_000 - (30 - i) * rise), None, false, (i as u64 + 1) * T,
                 ).0;
                 checks!(i == 30 || first.is_none());
             }
@@ -21800,8 +21800,8 @@ mod tests {
         let mut st = M5ThermalState::new();
         eqs!(
             st.step(
-                Some(100_000), MAX_MW, MAX_MW, 80_000, false, 0, Performance, Some(96_000), false,
-                T,
+                Some(100_000), MAX_MW, MAX_MW, 80_000, false, 0, Performance, Some(96_000), None,
+                false, T,
             ).0 => Some(54_250),
         );
     }
@@ -21828,7 +21828,7 @@ mod tests {
                 let live = budget as u32;
                 if let Some(mw) = st.step(
                     Some(100_000), live, MAX_MW, word as u32, false, 0, Performance,
-                    Some(temp_mc as i32), false, i * 1_000_000_000,
+                    Some(temp_mc as i32), None, false, i * 1_000_000_000,
                 ).0 { budget = i64::from(mw); }
                 temp_mc += (ambient_mc + power * 56 / 100 - temp_mc) / 10;
                 power = budget.min(DRAW_MW);
@@ -21860,7 +21860,7 @@ mod tests {
             temp_mc += (eq - temp_mc) / 10;
             if let Some(b) = st.step(
                 Some(100_000), MAX_MW, MAX_MW, draw as u32, false, 0, Performance, Some(temp_mc),
-                false, now * T,
+                None, false, now * T,
             ).0 {
                 budget_mw = i64::from(b);
             }
@@ -21870,7 +21870,8 @@ mod tests {
         /* 2. Go idle so the die cools and recent_power_mw clears. */
         now += 1;
         let _ = st.step(
-            Some(100_000), MAX_MW, MAX_MW, 0, false, 0, Balanced, Some(75_000), true, now * T,
+            Some(100_000), MAX_MW, MAX_MW, 0, false, 0, Balanced, Some(75_000), None, true,
+            now * T,
         );
 
         /* 3. Re-engage under much weaker cooling (75 C ambient, Balanced) with a bogus u32::MAX
@@ -21886,13 +21887,104 @@ mod tests {
             peak_mc = peak_mc.max(temp_mc);
             let reported = if i == 4 { u32::MAX } else { draw as u32 };
             if let Some(b) = st.step(
-                Some(100_000), MAX_MW, MAX_MW, reported, false, 0, Balanced, Some(temp_mc), false,
-                now * T,
+                Some(100_000), MAX_MW, MAX_MW, reported, false, 0, Balanced, Some(temp_mc), None,
+                false, now * T,
             ).0 {
                 budget_mw = i64::from(b);
             }
         }
         checks!(peak_mc <= 103_000, (99_000..=101_000).contains(&temp_mc));
+    }
+
+    /// Heat from outside the GPU: a CPU-heated hotspot leaves the GPU its power up to the target,
+    /// and nothing else about the governor changes.
+    #[test]
+    fn test_m5_thermal_outside_heat() {
+        use fw::{M5PowerProfile::Balanced, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const MAX_MW: u32 = 120_000;
+        const DRAW_MW: u32 = 25_000;
+
+        struct Gpu { st: M5ThermalState, budget: u32, now: u64 }
+        impl Gpu {
+            fn new() -> Self { Self { st: M5ThermalState::new(), budget: MAX_MW, now: 0 } }
+            /// One second at a hotspot and GPU die temperature; returns the fan request.
+            fn tick(
+                &mut self, hot: i32, die: Option<i32>, clamped: bool,
+            ) -> Option<fw::M5FanRequest> {
+                self.now += T;
+                let (budget, fans) = self.st.step(
+                    Some(100_000), self.budget, MAX_MW, DRAW_MW, clamped, 0, Balanced, Some(hot),
+                    die, false, self.now,
+                );
+                self.budget = budget.unwrap_or(self.budget);
+                if let Some(req) = fans {
+                    self.st.fans_active = req.permille != 0;
+                    self.st.fans_profile = self.st.fans_active.then_some(Balanced);
+                }
+                fans
+            }
+        }
+
+        /* The CPU holds the hotspot at 99 C, then at its own 100 C trip and a little over, with
+         * the GPU at 60 C: the GPU keeps more than it draws. Without the GPU sensors, or with the
+         * GPU as hot as the hotspot allows, it is governed from 96 C as before. The fans follow
+         * the hotspot in each case. */
+        let (mut cool, mut blind, mut own) = (Gpu::new(), Gpu::new(), Gpu::new());
+        for i in 0..64 {
+            let hot = (80_000 + i * 5_000).min(99_000);
+            let fans = blind.tick(hot, None, false);
+            checks!(cool.tick(hot, Some(60_000), false) == fans);
+            checks!(own.tick(hot, Some(hot - 6_000), false) == fans);
+            eqs!(cool.budget => MAX_MW, own.budget => blind.budget);
+        }
+        checks!(blind.budget < MAX_MW);
+        for hot in [100_500, 101_000, 101_500].into_iter().cycle().take(300) {
+            let fans = blind.tick(hot, None, false);
+            checks!(cool.tick(hot, Some(60_000), false) == fans);
+            checks!(own.tick(hot, Some(hot - 6_000), false) == fans);
+            checks!(cool.budget >= DRAW_MW);
+            eqs!(own.budget => blind.budget);
+        }
+        checks!(blind.budget < DRAW_MW);
+
+        /* From 103 C on the source of the heat does not matter: same budgets, down to the floor. */
+        let (mut cool, mut blind, mut lowest) = (Gpu::new(), Gpu::new(), MAX_MW);
+        for hot in [103_000, 104_000, 109_000, 105_000, 103_000].into_iter().cycle().take(120) {
+            let fans = blind.tick(hot, None, false);
+            checks!(cool.tick(hot, Some(60_000), false) == fans);
+            eqs!(cool.budget => blind.budget);
+            lowest = lowest.min(cool.budget);
+        }
+        eqs!(lowest => 10_000);
+
+        /* A CPU burst through the engage point at 5 C/s does not cut the GPU below its draw. */
+        let mut gpu = Gpu::new();
+        for hot in [85_000, 90_000, 95_000, 100_000] { let _ = gpu.tick(hot, Some(60_000), false); }
+        checks!(gpu.budget < MAX_MW, gpu.budget >= DRAW_MW);
+
+        /* The firmware clamped the GPU while the governor stood back: it governs from 95 C (the
+         * target is 1 C lower) until the target recovers after ten minutes. */
+        let mut gpu = Gpu::new();
+        let _ = gpu.tick(98_000, Some(60_000), false);
+        eqs!(gpu.budget => MAX_MW);
+        let _ = gpu.tick(98_000, Some(60_000), true);
+        for _ in 0..60 { let _ = gpu.tick(80_000, Some(60_000), false); }
+        eqs!(gpu.budget => MAX_MW);
+        for _ in 0..3 { let _ = gpu.tick(95_000, Some(60_000), false); }
+        checks!(gpu.budget < MAX_MW);
+        for _ in 0..600 { let _ = gpu.tick(80_000, Some(60_000), false); }
+        for _ in 0..3 { let _ = gpu.tick(98_000, Some(60_000), false); }
+        eqs!(gpu.budget => MAX_MW);
+
+        /* The sensors are read only where they can matter. */
+        checks!(
+            !M5ThermalState::wants_gpu_die(Some(100_000), Some(89_999)),
+            M5ThermalState::wants_gpu_die(Some(100_000), Some(90_000)),
+            !M5ThermalState::wants_gpu_die(None, Some(99_000)),
+            !M5ThermalState::wants_gpu_die(Some(100_000), None),
+        );
     }
 
     /// J704 describes a low-power cap but no passive trip: the cap applies while the GPU is
@@ -21906,7 +21998,7 @@ mod tests {
         let mut st = M5ThermalState::new();
         let mut step = |live, cap, profile, idle, now| {
             let (budget, fans) = st.step(
-                None, live, max, 0, false, cap, profile, None, idle, now * T,
+                None, live, max, 0, false, cap, profile, None, None, idle, now * T,
             );
             checks!(fans.is_none());
             budget
@@ -21957,14 +22049,15 @@ mod tests {
 
             /* Below engage (target - 4 C = 96 C): Region C stays untouched. */
             let (pub_mw, _) = st.step(
-                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(95_000), false, T,
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(95_000), None,
+                false, T,
             );
             eqs!(pub_mw => None);
 
             /* At engage (96 C): PI engages below max_mw in 250 mW steps. */
             let (pub_mw, _) = st.step(
-                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(96_000), false,
-                2 * T,
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(96_000), None,
+                false, 2 * T,
             );
             let engaged = ok!(pub_mw);
             checks!(engaged >= 10_000 && engaged < max_mw && engaged % 250 == 0);
@@ -21972,8 +22065,8 @@ mod tests {
 
             /* Sustained heat above target drives budget further down, never below 10 W floor. */
             let (pub_mw, _) = st.step(
-                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(103_000), false,
-                3 * T,
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(103_000), None,
+                false, 3 * T,
             );
             let hot = ok!(pub_mw);
             checks!(hot >= 10_000 && hot < engaged && hot % 250 == 0);
@@ -21981,15 +22074,15 @@ mod tests {
 
             /* Firmware emergency clamp holds the live budget steady without releasing. */
             let (pub_mw, _) = st.step(
-                TARGET, live, max_mw, 0, true, 0, M5PowerProfile::Balanced, Some(101_000), false,
-                4 * T,
+                TARGET, live, max_mw, 0, true, 0, M5PowerProfile::Balanced, Some(101_000), None,
+                false, 4 * T,
             );
             eqs!(pub_mw => None);
 
             /* CLPC low-power cap below current budget clamps further. */
             let (pub_mw, _) = st.step(
                 TARGET, live, max_mw, 0, false, 11_000, M5PowerProfile::LowPower, Some(92_000),
-                false, 5 * T,
+                None, false, 5 * T,
             );
             let capped = ok!(pub_mw);
             checks!(capped <= 11_000 && capped % 250 == 0);
@@ -21997,7 +22090,8 @@ mod tests {
 
             /* Idle restores exact calibrated maximum budget. */
             let (pub_mw, _) = st.step(
-                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, None, true, 6 * T,
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, None, None, true,
+                6 * T,
             );
             eqs!(pub_mw => Some(max_mw));
         }
