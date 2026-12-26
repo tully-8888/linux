@@ -1400,18 +1400,25 @@ static void apple_clpc_gpu_busy_clear_test(struct kunit *test)
 static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 {
 	static const u32 ladder[APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS] = {
-		1, 2, 4, 6,
-		0, 0, 0, 3,
+		1, 2, 6, 6,
+		0, 0, 2, 3,
 	};
 	static const u32 too_high[APPLE_CLPC_RAILS * APPLE_CLPC_LEVELS] = {
-		1, 2, 4, 6,
-		0, 0, 0, 4,
+		1, 2, 6, 6,
+		0, 0, 2, 4,
 	};
 	static const u32 permille[3] = { 160, 500, 800 };
+	static const struct {
+		unsigned int busy, dcs, soc;
+	} steps[] = {
+		{ 0, 1, 0 }, { 159, 1, 0 }, { 160, 2, 0 }, { 499, 2, 0 },
+		{ 500, 6, 2 }, { 799, 6, 2 }, { 800, 6, 3 }, { 1000, 6, 3 },
+	};
 	struct apple_clpc_hw hw = {};
 	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
 	struct device dev = {};
+	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
 	kref_init(&gpu->ref);
@@ -1436,18 +1443,28 @@ static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 						    ARRAY_SIZE(ladder),
 						    permille,
 						    ARRAY_SIZE(permille)));
-	/* Saturated GPU work (>= 800 permille) lifts fabric to 3; lighter work stays at 0. */
-	memset(demand, 0, sizeof(demand));
-	apple_clpc_gpu_set_busy(gpu, 600);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
-	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
-	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
+	/*
+	 * Light work stays at fabric 0, half-busy work gets the fallback floor
+	 * and saturated work (>= 800 permille) lifts fabric to 3.
+	 */
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		memset(demand, 0, sizeof(demand));
+		apple_clpc_gpu_set_busy(gpu, steps[i].busy);
+		KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+		KUNIT_EXPECT_EQ_MSG(test, demand[APPLE_CLPC_DCS], steps[i].dcs,
+				    "DCS at %u permille", steps[i].busy);
+		KUNIT_EXPECT_EQ_MSG(test, demand[APPLE_CLPC_SOC], steps[i].soc,
+				    "fabric at %u permille", steps[i].busy);
+	}
+	KUNIT_EXPECT_EQ(test, hw.gpu_busy[APPLE_CLPC_DCS][2], hw.gpu[APPLE_CLPC_DCS]);
+	KUNIT_EXPECT_EQ(test, hw.gpu_busy[APPLE_CLPC_SOC][2], hw.gpu[APPLE_CLPC_SOC]);
 
+	/* An idle GPU votes for nothing, whatever share it last reported. */
 	memset(demand, 0, sizeof(demand));
-	apple_clpc_gpu_set_busy(gpu, 850);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
-	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 6u);
-	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
+	apple_clpc_gpu_set_active(gpu, false);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_gpu_input_demand(&hw, gpu, demand));
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
 
 	/* Fabric state 4 does not exist on T6050 and stays rejected. */
 	KUNIT_EXPECT_FALSE(test, apple_clpc_dt_apply(&dev, &apple_clpc_hw_t6050,
