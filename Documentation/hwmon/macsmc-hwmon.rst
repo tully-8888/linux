@@ -98,6 +98,10 @@ partial result. Keys absent from the firmware are skipped.
 With ``apple,discover-temperatures`` the listed keys add no channels: the
 discovered channel of each listed key joins the zone.
 
+The temperature channels listed in ``apple,gpu-die-keys`` are the GPU's own
+sensors. Their hottest reading supplies the ``macsmc_gpu_die`` thermal zone,
+which has no trips. The M5 GPU governor compares it with the SoC hotspot.
+
 Discovered temperatures use their SMC key as ``tempX_label`` by default.
 The optional ``apple,temperature-labels`` property can give discovered
 channels physical labels where their locations are known. It does not

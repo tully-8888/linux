@@ -98,6 +98,8 @@ struct macsmc_hwmon_sensor {
 	bool die_seen;
 	/* One-shot log guard while a never-valid die sensor is skipped. */
 	bool die_warned;
+	/* Part of the GPU die temperature zone (apple,gpu-die-keys). */
+	bool gpu_die;
 	/* Watched while a fan is in manual mode (apple,fan-guard-keys). */
 	bool guard;
 	/* Latched once this guard sensor has produced a valid in-range reading. */
@@ -245,6 +247,8 @@ struct macsmc_hwmon {
 	/* SoC die temperature keys listed, and the ones present. */
 	u32 die_listed;
 	u32 die_count;
+	/* GPU die temperature keys present. */
+	u32 gpu_die_count;
 	/* DT-supplied hotspot fan-assistance trip on macsmc_soc_die. */
 	struct macsmc_hwmon_fan_assist fan_assist;
 	bool fan_assist_valid;
@@ -2245,6 +2249,33 @@ static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 }
 
 /*
+ * apple,gpu-die-keys: temperature channels (discovered or described) on the GPU
+ * part of the die. Keys this SMC lacks, as on a part with fewer GPU cores, are
+ * skipped.
+ */
+static void macsmc_hwmon_parse_gpu_die_keys(struct macsmc_hwmon *hwmon)
+{
+	struct device_node *np = hwmon->dev->of_node;
+	int i, n = of_property_count_strings(np, "apple,gpu-die-keys");
+
+	for (i = 0; i < n; i++) {
+		struct macsmc_hwmon_sensor *sensor;
+		const char *key;
+
+		if (of_property_read_string_index(np, "apple,gpu-die-keys", i, &key) ||
+		    strlen(key) != 4) {
+			dev_warn(hwmon->dev, "ignoring an invalid GPU die key\n");
+			continue;
+		}
+		sensor = macsmc_hwmon_find_temp(hwmon, _SMC_KEY(key));
+		if (sensor && !sensor->gpu_die) {
+			sensor->gpu_die = true;
+			hwmon->gpu_die_count++;
+		}
+	}
+}
+
+/*
  * Fan data is exposed by the SMC as multiple sensors.
  *
  * The devicetree schema reuses apple,key-id for the actual fan speed sensor.
@@ -2545,13 +2576,19 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
  * binned SKU's SMC, or a sensor briefly unavailable at boot) is skipped while
  * other die sensors are live and joins automatically as soon as it reads
  * validly. A sensor below its no-data threshold is powered down and left out.
+ *
+ * The GPU die temperature zone is the hottest of the GPU's own sensors, read by
+ * the same rules. It tells a GPU driver whether the SoC hotspot is the GPU's
+ * heat or its neighbours'; it has no trips and its reads are not cached.
  */
 #if IS_ENABLED(CONFIG_THERMAL)
 #define MACSMC_SOC_DIE_ZONE	"macsmc_soc_die"
 /* Discovery reserves this DT sensor ID for the aggregate die temperature. */
 #define MACSMC_SOC_DIE_SENSOR_ID	1000
+#define MACSMC_GPU_DIE_ZONE	"macsmc_gpu_die"
 
-static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
+/* The hottest sensor of the GPU die zone, or else of the SoC die zone (die_lock). */
+static int macsmc_hwmon_hottest(struct macsmc_hwmon *hwmon, bool gpu, int *temp)
 {
 	bool found = false;
 	long hottest = 0, value;
@@ -2559,20 +2596,10 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 	u32 i;
 	int ret;
 
-	guard(mutex)(&hwmon->die_lock);
-
-	if (hwmon->die_cache_valid &&
-	    time_before(jiffies,
-			hwmon->die_cache_jiffies + msecs_to_jiffies(MACSMC_DIE_CACHE_MS))) {
-		*temp = hwmon->die_cache_temp;
-		return 0;
-	}
-	hwmon->die_cache_valid = false;
-
 	for (i = 0; i < hwmon->temp.count; i++) {
 		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[i];
 
-		if (!sensor->die)
+		if (gpu ? !sensor->gpu_die : !sensor->die)
 			continue;
 		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, &value);
 		if (!ret) {
@@ -2590,8 +2617,8 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 			if (hwmon->dev && !sensor->die_warned) {
 				sensor->die_warned = true;
 				dev_info(hwmon->dev,
-					 "SoC die key %c%c%c%c unavailable (%d); skipping until valid\n",
-					 sensor->macsmc_key >> 24,
+					 "%s die key %c%c%c%c unavailable (%d); skipping until valid\n",
+					 gpu ? "GPU" : "SoC", sensor->macsmc_key >> 24,
 					 (sensor->macsmc_key >> 16) & 0xff,
 					 (sensor->macsmc_key >> 8) & 0xff,
 					 sensor->macsmc_key & 0xff, ret);
@@ -2606,10 +2633,31 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 	if (!found)
 		return first_err ?: -ENODATA;
 
-	hwmon->die_cache_temp = hottest;
+	*temp = hottest;
+	return 0;
+}
+
+static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
+{
+	int ret;
+
+	guard(mutex)(&hwmon->die_lock);
+
+	if (hwmon->die_cache_valid &&
+	    time_before(jiffies,
+			hwmon->die_cache_jiffies + msecs_to_jiffies(MACSMC_DIE_CACHE_MS))) {
+		*temp = hwmon->die_cache_temp;
+		return 0;
+	}
+	hwmon->die_cache_valid = false;
+
+	ret = macsmc_hwmon_hottest(hwmon, false, temp);
+	if (ret)
+		return ret;
+
+	hwmon->die_cache_temp = *temp;
 	hwmon->die_cache_jiffies = jiffies;
 	hwmon->die_cache_valid = true;
-	*temp = hottest;
 	return 0;
 }
 
@@ -2620,6 +2668,18 @@ static int macsmc_hwmon_die_get_temp(struct thermal_zone_device *tz, int *temp)
 
 static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
 	.get_temp = macsmc_hwmon_die_get_temp,
+};
+
+static int macsmc_hwmon_gpu_die_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+
+	guard(mutex)(&hwmon->die_lock);
+	return macsmc_hwmon_hottest(hwmon, true, temp);
+}
+
+static const struct thermal_zone_device_ops macsmc_hwmon_gpu_die_ops = {
+	.get_temp = macsmc_hwmon_gpu_die_get_temp,
 };
 
 /*
@@ -3006,6 +3066,24 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 			 MACSMC_SOC_DIE_ZONE, keys, hwmon->die_count, hwmon->die_listed);
 	return devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);
 }
+
+static int macsmc_hwmon_gpu_die_register(struct macsmc_hwmon *hwmon)
+{
+	struct thermal_zone_device *tz;
+
+	if (!hwmon->gpu_die_count)
+		return 0;
+
+	tz = thermal_tripless_zone_device_register(MACSMC_GPU_DIE_ZONE, hwmon,
+						   &macsmc_hwmon_gpu_die_ops, NULL);
+	if (IS_ERR(tz)) {
+		dev_warn(hwmon->dev, "cannot register the GPU die temperature zone (%pe)\n", tz);
+		return 0;
+	}
+	dev_info(hwmon->dev, "GPU die temperature zone %s: hottest of %u keys\n",
+		 MACSMC_GPU_DIE_ZONE, hwmon->gpu_die_count);
+	return devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);
+}
 #else
 static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmon)
 {
@@ -3013,6 +3091,11 @@ static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmo
 }
 
 static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
+{
+	return 0;
+}
+
+static int macsmc_hwmon_gpu_die_register(struct macsmc_hwmon *hwmon)
 {
 	return 0;
 }
@@ -3658,6 +3741,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 		macsmc_hwmon_fans_init_user_control(hwmon);
 	}
 
+	macsmc_hwmon_parse_gpu_die_keys(hwmon);
 	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);
 	if (ret)
@@ -3699,6 +3783,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	macsmc_hwmon_debugfs_init(hwmon);
 
 	ret = macsmc_hwmon_die_register(hwmon);
+	if (ret)
+		return ret;
+
+	ret = macsmc_hwmon_gpu_die_register(hwmon);
 	if (ret)
 		return ret;
 

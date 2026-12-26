@@ -330,6 +330,65 @@ static void macsmc_hwmon_test_die_skips_no_data(struct kunit *test)
 }
 
 /*
+ * The GPU die zone reads only the GPU's keys: a hotter CPU sensor does not show in it, an error
+ * from a GPU sensor that worked before is returned, and a powered-down GPU has no temperature.
+ */
+static void macsmc_hwmon_test_gpu_die(struct kunit *test)
+{
+	struct {
+		struct apple_smc smc;
+		struct macsmc_hwmon_sensor sensors[3];
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	struct macsmc_hwmon *hwmon;
+	int temp = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hwmon = &ctx->hwmon;
+	hwmon->smc = &ctx->smc;
+	hwmon->temp.sensors = ctx->sensors;
+	hwmon->temp.count = 3;
+
+	mutex_init(&hwmon->die_lock);
+	/* Tp01 (45.5 C) is the SoC die zone, Tg0f and Tp0n stand for two GPU sensors. */
+	die_test_sensor(&ctx->sensors[0], _SMC_KEY("Tg0f"));
+	die_test_sensor(&ctx->sensors[1], _SMC_KEY("Tp01"));
+	die_test_sensor(&ctx->sensors[2], _SMC_KEY("Tp0n"));
+	ctx->sensors[0].die = false;
+	ctx->sensors[0].gpu_die = true;
+	ctx->sensors[0].has_no_data_below = true;
+	ctx->sensors[0].no_data_below = 10000;
+	ctx->sensors[2].die = false;
+	ctx->sensors[2].gpu_die = true;
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+
+	/* A GPU sensor this part never had is skipped. */
+	die_test_opt_err = -EIO;
+	die_test_gpu = DIE_TEST_F40;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_hottest(hwmon, true, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 40000);
+	KUNIT_EXPECT_EQ(test, die_test_sample(hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 45500);
+
+	die_test_opt_err = 0;
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_hottest(hwmon, true, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 50000);
+
+	/* It worked before: no partial maximum. */
+	die_test_opt_err = -EIO;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_hottest(hwmon, true, &temp), -EIO);
+	KUNIT_EXPECT_EQ(test, die_test_sample(hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 45500);
+
+	die_test_opt_err = 0;
+	ctx->sensors[2].gpu_die = false;
+	die_test_gpu = DIE_TEST_F4_607;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_hottest(hwmon, true, &temp), -ENODATA);
+}
+
+/*
  * A die sensor that has never returned a valid reading (e.g. a fused-off core
  * on a binned SKU, or a brief boot-time glitch) is skipped while other sensors
  * are live, joins as soon as it returns a valid reading, and fails the zone
@@ -635,6 +694,22 @@ static struct macsmc_hwmon *hwmon_test_channels(struct kunit *test, struct hwmon
 	return hwmon;
 }
 
+/* apple,gpu-die-keys marks the channels of the keys that are here, once each. */
+static void macsmc_hwmon_test_gpu_die_keys(struct kunit *test)
+{
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct macsmc_hwmon *hwmon = hwmon_test_channels(test, bus);
+	struct macsmc_hwmon_sensor *gpu = macsmc_hwmon_find_temp(hwmon, _SMC_KEY("Tg0f"));
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	macsmc_hwmon_parse_gpu_die_keys(hwmon);
+	KUNIT_EXPECT_EQ(test, hwmon->gpu_die_count, 1);
+	for (i = 0; i < hwmon->temp.count; i++)
+		KUNIT_EXPECT_EQ(test, hwmon->temp.sensors[i].gpu_die,
+				&hwmon->temp.sensors[i] == gpu);
+}
+
 static void hwmon_test_electrical(struct kunit *test, struct hwmon_test_bus *bus)
 {
 	static const struct {
@@ -796,11 +871,13 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
 	KUNIT_CASE(macsmc_hwmon_test_cell_voltage),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
+	KUNIT_CASE(macsmc_hwmon_test_gpu_die_keys),
 #endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 	KUNIT_CASE(macsmc_hwmon_test_group_members),
 	KUNIT_CASE(macsmc_hwmon_test_group_read),
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
+	KUNIT_CASE(macsmc_hwmon_test_gpu_die),
 	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
 #endif
 	{}
