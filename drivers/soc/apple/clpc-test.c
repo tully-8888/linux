@@ -2818,11 +2818,17 @@ static void apple_clpc_ecluster_map_test(struct kunit *test)
 	struct apple_clpc_hw *zero_fabric_hw = kunit_kzalloc(test, sizeof(*zero_fabric_hw),
 							     GFP_KERNEL);
 	struct apple_clpc_cluster *cl = kunit_kzalloc(test, sizeof(*cl), GFP_KERNEL);
+	struct cpufreq_policy *policy = kunit_kzalloc(test, sizeof(*policy), GFP_KERNEL);
 	unsigned int q;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, zero_fabric_hw);
 	KUNIT_ASSERT_NOT_NULL(test, cl);
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	/* The J714s P-cluster under a 3.51 GHz cap */
+	policy->cur = 3432000;
+	policy->max = 3432000;
+	policy->cpuinfo.max_freq = 4608000;
 	clpc->hw = &apple_clpc_hw_t6041;
 	clpc->max_capacity_dmips = 1024;
 	cl->capacity_dmips = 668;
@@ -2957,7 +2963,42 @@ static void apple_clpc_ecluster_map_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 6u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
+
+	/* So does a cluster at a frequency limit in the quarter below the top. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_clock(cl, policy), 74u);
+	KUNIT_EXPECT_TRUE(test, cl->at_limit);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 74);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
+	/* An idle one asks for nothing. */
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT - 1, 74);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+	/* A limit in the lower half keeps the table. */
+	cl->streak = 2;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 49);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 2u);
+	/* The same clock with room above it is not at a limit. */
+	policy->max = 4608000;
+	KUNIT_EXPECT_EQ(test, apple_clpc_cluster_clock(cl, policy), 74u);
+	KUNIT_EXPECT_FALSE(test, cl->at_limit);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 74);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 2u);
+
+	/* In low power, or without a board floor, a limit changes nothing. */
+	cl->at_limit = true;
+	clpc->hw = &apple_clpc_hw_t6041;
+	clpc->low_power = true;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 2u);
+	clpc->low_power = false;
 	clpc->cpu_top_set = false;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 2u);
 
 	/* T8152 (800 vs 1024) is opted out and stays on the full table. */
 	memset(cl, 0, sizeof(*cl));

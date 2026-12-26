@@ -265,6 +265,8 @@ struct apple_clpc_cluster {
 	unsigned int sustained_min_khz;
 	unsigned int streak;
 	unsigned int level;
+	/* Running at the highest clock its cpufreq limits allow */
+	bool at_limit;
 	unsigned int request[APPLE_CLPC_RAILS];
 	/* The platform profile's frequency ceiling (0 for none) and its top */
 	struct freq_qos_request max_qos;
@@ -349,8 +351,9 @@ struct apple_clpc {
 	const struct apple_clpc_hw *hw;
 	/*
 	 * The board's states for a CPU cluster busy in the top quarter of its
-	 * range (apple,cpu-busy-floor) outside the low-power profile, in place
-	 * of the top of @hw->map; GPU and ANE demand still use @hw. Unset:
+	 * range, or at a frequency limit in the quarter below it
+	 * (apple,cpu-busy-floor), outside the low-power profile, in place of
+	 * the @hw->map states; GPU and ANE demand still use @hw. Unset:
 	 * @hw->map applies.
 	 */
 	u8 cpu_top[APPLE_CLPC_RAILS];
@@ -1214,6 +1217,23 @@ static unsigned int apple_clpc_cpu_state(const struct apple_clpc *clpc,
 }
 
 /*
+ * The quarter whose states a cluster in quarter @q asks for. A frequency limit
+ * can end just below the top quarter: a 3.51 GHz cap leaves the J714s P-cluster
+ * at 74% of its range and the M-clusters at 80%. A cluster that runs at such a
+ * limit needs memory no less than one in the top quarter, so it asks for the
+ * board's floor too. A limit in the lower half of the range keeps the table.
+ */
+static unsigned int apple_clpc_cpu_quarter(const struct apple_clpc *clpc,
+					   const struct apple_clpc_cluster *cl,
+					   unsigned int q)
+{
+	if (clpc->cpu_top_set && !READ_ONCE(clpc->low_power) &&
+	    cl->at_limit && q == APPLE_CLPC_LEVELS - 2)
+		return APPLE_CLPC_LEVELS - 1;
+	return q;
+}
+
+/*
  * The busiest CPU of @cl since @base_wall/@base_idle, in percent, and move
  * the baselines to now.
  */
@@ -1290,9 +1310,22 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 		}
 		state = low_cap ? min_t(unsigned int, low_cap_map[rail][q],
 					clpc->hw->map[rail][q]) :
-				  apple_clpc_cpu_state(clpc, rail, q);
+				  apple_clpc_cpu_state(clpc, rail,
+						       apple_clpc_cpu_quarter(clpc, cl, q));
 		cl->request[rail] = state;
 	}
+}
+
+/* The clock of @policy in percent of the hardware maximum, and whether a limit holds it there. */
+static unsigned int apple_clpc_cluster_clock(struct apple_clpc_cluster *cl,
+					     const struct cpufreq_policy *policy)
+{
+	unsigned int cur = READ_ONCE(policy->cur);
+
+	if (!policy->cpuinfo.max_freq)
+		return 0;
+	cl->at_limit = cur >= policy->max;
+	return cur * 100 / policy->cpuinfo.max_freq;
 }
 
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
@@ -1302,12 +1335,13 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	unsigned int busy, level = 0;
 
 	busy = apple_clpc_busy_since(cl, clpc->wall, clpc->idle);
+	cl->at_limit = false;
 
 	policy = apple_clpc_cluster_policy_get(cl);
 	if (policy) {
 		down_read(&policy->rwsem);
-		if (!policy_is_inactive(policy) && policy->cpuinfo.max_freq)
-			level = READ_ONCE(policy->cur) * 100 / policy->cpuinfo.max_freq;
+		if (!policy_is_inactive(policy))
+			level = apple_clpc_cluster_clock(cl, policy);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
