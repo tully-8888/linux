@@ -345,14 +345,17 @@
 			apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 			/*
 			 * T6050 GPU busy-share memory-state ladder (common across
-			 * M5 Pro/Max/Ultra die 0): DCS 1, 2, 4, 6 and fabric
-			 * 0, 0, 0, 3 at 160, 500 and 800 permille. The top
-			 * column uses T6050's top DCS 6 / fabric 3 states;
-			 * lower columns keep light compositing below the CPU
-			 * floor while long/saturated bursts lift to the top
-			 * column. Validated on J716c (16-inch M5 Max).
+			 * M5 Pro/Max/Ultra die 0): DCS 1, 2, 6, 6 and fabric
+			 * 0, 0, 2, 3 at 160, 500 and 800 permille. The top
+			 * column uses T6050's top DCS 6 / fabric 3 states,
+			 * validated on J716c (16-inch M5 Max). A GPU busy at
+			 * least half of the time gets DCS 6 / fabric 2, the
+			 * floor it has without this ladder: fabric 2 already
+			 * runs at the top fabric clock, 2.5 times that of
+			 * fabric 0. The two lower columns keep light
+			 * compositing below the CPU floor.
 			 */
-			apple,gpu-busy-memory-states = <1 2 4 6>, <0 0 0 3>;
+			apple,gpu-busy-memory-states = <1 2 6 6>, <0 0 2 3>;
 			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};

@@ -5151,8 +5151,9 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * fallback GPU floor holds DCS 6 and fabric 2 (matching macOS's PMP floor for
  * compute: bandwidth-bound GPU work runs about 11% slower at DCS 5). With the
  * DT ladder, saturated GPU work (>= 800 permille) lifts fabric to 3 (the top
- * T6050 fabric state, validated against @gpu_max) while lighter work stays at
- * fabric 0.
+ * T6050 fabric state, validated against @gpu_max), work that keeps the GPU
+ * busy at least half of the time (>= 500 permille) gets the fallback floor,
+ * and lighter work stays at fabric 0.
  *
  * Sampling stays on time with no vote held. From a deferrable timer, a CPU
  * that went busy after an idle spell waited for the timer's own CPU to wake,
