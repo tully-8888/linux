@@ -1135,6 +1135,123 @@ static void cft_test_resume(struct kunit *test)
 #endif
 }
 
+#ifdef CONFIG_SUSPEND
+struct cft_s2idle_state {
+	suspend_state_t target;
+	bool hooked;
+};
+
+static void cft_restore_s2idle(void *data)
+{
+	struct cft_s2idle_state *state = data;
+
+	pm_suspend_target_state = state->target;
+	apple_soc_cpufreq_s2idle_hooked = state->hooked;
+}
+
+/* There is no cpufreq driver here for the core's own notification. */
+static void cft_sleep_notify(struct cpufreq_policy *policy, struct cpufreq_freqs *freqs)
+{
+	KUNIT_EXPECT_EQ(kunit_get_current_test(), freqs->old, policy->cur);
+	policy->cur = freqs->new;
+}
+
+/* A cluster in P-state 4 with the slowest state as its suspend frequency. */
+static struct cft_ctx *cft_sleep_setup(struct kunit *test,
+				       const struct apple_soc_cpufreq_info *info)
+{
+	struct cft_ctx *ctx = cft_setup(test, info, 4);
+	struct cpufreq_policy *policy = ctx->policy;
+
+	kunit_activate_static_stub(test, apple_soc_cpufreq_sleep_notify, cft_sleep_notify);
+	policy->cur = 1200000;
+	policy->suspend_freq = policy->freq_table[0].frequency;
+	return ctx;
+}
+
+static void cft_expect_state(struct kunit *test, struct cft_ctx *ctx,
+			     unsigned int pstate, unsigned int freq)
+{
+	const struct apple_soc_cpufreq_info *info = ctx->priv->info;
+	u64 state = (cft_cmd(ctx->regs) & info->ps1_mask) >> info->ps1_shift;
+
+	KUNIT_EXPECT_EQ(test, state, pstate);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, freq);
+}
+#endif
+
+/*
+ * Devices suspend and resume at the policy maximum around suspend-to-idle, and
+ * only the sleep itself is at the suspend frequency, whatever the minimum is.
+ */
+static void cft_test_s2idle(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	static const struct apple_soc_cpufreq_info *const socs[] = {
+		&soc_t6050_info, &soc_t8112_info,
+	};
+	struct cft_s2idle_state *state;
+	unsigned int i;
+
+	state = kunit_kmalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->target = pm_suspend_target_state;
+	state->hooked = apple_soc_cpufreq_s2idle_hooked;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, cft_restore_s2idle, state), 0);
+
+	for (i = 0; i < ARRAY_SIZE(socs); i++) {
+		struct cft_ctx *ctx = cft_sleep_setup(test, socs[i]);
+		struct cpufreq_policy *policy = ctx->policy;
+
+		/* A limit on the running system stays one while devices sleep. */
+		policy->max = 2400000;
+		policy->min = 1800000;
+
+		apple_soc_cpufreq_s2idle_hooked = true;
+		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+		KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(policy), 0);
+		cft_expect_state(test, ctx, 10, 2400000);
+		KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_s2idle_enter(policy), 0);
+		cft_expect_state(test, ctx, 1, 600000);
+		KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_s2idle_exit(policy), 0);
+		cft_expect_state(test, ctx, 10, 2400000);
+		KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(policy), 0);
+		cft_expect_state(test, ctx, 10, 2400000);
+	}
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
+/* Other sleeps, and a system without the device, take the suspend frequency at once. */
+static void cft_test_suspend_freq(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct cft_s2idle_state *state;
+	struct cft_ctx *ctx;
+
+	state = kunit_kmalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->target = pm_suspend_target_state;
+	state->hooked = apple_soc_cpufreq_s2idle_hooked;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, cft_restore_s2idle, state), 0);
+
+	apple_soc_cpufreq_s2idle_hooked = true;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	ctx = cft_sleep_setup(test, &soc_t6050_info);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
+	cft_expect_state(test, ctx, 1, 600000);
+
+	apple_soc_cpufreq_s2idle_hooked = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	ctx = cft_sleep_setup(test, &soc_t6050_info);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
+	cft_expect_state(test, ctx, 1, 600000);
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
 /*
  * Board thermal ownership cap
  */
@@ -4059,6 +4176,8 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_drain),
 	KUNIT_CASE(cft_test_set_target_lazy),
 	KUNIT_CASE(cft_test_suspend_lazy),
+	KUNIT_CASE(cft_test_s2idle),
+	KUNIT_CASE(cft_test_suspend_freq),
 	KUNIT_CASE(cft_test_resume),
 	KUNIT_CASE(cft_test_resume_hibernation_scope),
 	KUNIT_CASE(cft_test_park_restore),

@@ -28,6 +28,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
 #include <linux/sched/topology.h>
@@ -1932,15 +1933,198 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 static void apple_fast_die_suspend(struct apple_fast_die *fd);
 static void apple_fast_die_resume(struct apple_fast_die *fd);
 
+/* Tells the cpufreq core of a change that is done, as a waited-for request does. */
+static void apple_soc_cpufreq_sleep_notify(struct cpufreq_policy *policy,
+					   struct cpufreq_freqs *freqs)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_soc_cpufreq_sleep_notify, policy, freqs);
+
+	cpufreq_freq_transition_begin(policy, freqs);
+	cpufreq_freq_transition_end(policy, freqs, 0);
+}
+
 /*
+ * Moves a cluster whose governor has stopped to the highest state up to
+ * @target_freq, or with 0 to the last one requested. With @floor, the policy
+ * minimum applies as for any other request.
+ *
  * On a verify_transition SoC policy->cur is the last fast-switch request,
  * which the cluster may not hold: it may still be pending, be lost to a
  * failure that stopped requests, or have been moved since by a fast
  * die-temperature limit, see apple_soc_cpufreq_lazy_cap(). The core skips a
  * suspend frequency equal to policy->cur, so settle the cluster first,
  * writing and verifying the pending request or reporting the failure, and
- * record the state it settled in as policy->cur before the generic suspend.
+ * record the state it settled in as policy->cur.
  */
+static int apple_soc_cpufreq_sleep_freq(struct cpufreq_policy *policy,
+					unsigned int target_freq, bool floor)
+{
+	struct apple_cpu_priv *priv = policy->driver_data;
+	bool verify = priv->info->verify_transition;
+	int pstate = verify ? apple_soc_cpufreq_drain(priv) : -1;
+	const struct cpufreq_frequency_table *pos;
+	unsigned int old_freq, freq;
+	unsigned long flags;
+	int ret;
+
+	/* Not cpufreq_table_find_index_h(), which applies the minimum always. */
+	freq = 0;
+	if (target_freq && policy->freq_table) {
+		cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+			if (pos->frequency <= target_freq && pos->frequency > freq) {
+				freq = pos->frequency;
+				pstate = pos->driver_data;
+			}
+		}
+	}
+	if (!verify && pstate < 0)
+		return 0;
+
+	raw_spin_lock_irqsave(&priv->lock, flags);
+	if (pstate < 0)
+		pstate = priv->expected_pstate;
+	if (floor)
+		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
+	else
+		pstate = min_t(unsigned int, pstate, priv->cap_pstate);
+	old_freq = verify ? apple_soc_cpufreq_state_freq(priv, priv->expected_pstate) :
+			    READ_ONCE(policy->cur);
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
+
+	ret = apple_soc_cpufreq_set_pstate(priv, pstate);
+	if (ret) {
+		if (verify && target_freq) {
+			raw_spin_lock_irqsave(&priv->lock, flags);
+			apple_soc_cpufreq_publish_cur(priv, priv->expected_pstate,
+						      false);
+			raw_spin_unlock_irqrestore(&priv->lock, flags);
+		}
+		return ret;
+	}
+
+	freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
+	if (target_freq && freq && freq != old_freq) {
+		struct cpufreq_freqs freqs = {
+			.old = old_freq ?: READ_ONCE(policy->cur),
+			.new = freq,
+		};
+
+		apple_soc_cpufreq_sleep_notify(policy, &freqs);
+	} else if (freq) {
+		apple_soc_cpufreq_record_cur(policy, freq, true);
+	}
+	return 0;
+}
+
+/*
+ * Suspend-to-idle
+ *
+ * The core suspends cpufreq before the first device and resumes it after the
+ * last one. The CPUs stay up in suspend-to-idle, so at the suspend frequency,
+ * the slowest there is, every device would suspend and resume at that speed.
+ * Let the clusters run at the policy maximum meanwhile, and take them to the
+ * suspend frequency only for the sleep itself: from the noirq suspend to the
+ * noirq resume of a device that is there for its callbacks.
+ *
+ * The policy minimum is for running work. It does not apply in the sleep, or
+ * a minimum set by the user or a driver would keep an idle cluster at that
+ * state, and its voltage, until the wake.
+ */
+static struct platform_device *apple_soc_cpufreq_s2idle_pdev;
+static bool apple_soc_cpufreq_s2idle_hooked;
+
+static bool apple_soc_cpufreq_s2idle(void)
+{
+	return apple_soc_cpufreq_s2idle_hooked &&
+	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+}
+
+static int apple_soc_cpufreq_s2idle_enter(struct cpufreq_policy *policy)
+{
+	return apple_soc_cpufreq_sleep_freq(policy, policy->suspend_freq, false);
+}
+
+static int apple_soc_cpufreq_s2idle_exit(struct cpufreq_policy *policy)
+{
+	return apple_soc_cpufreq_sleep_freq(policy, policy->max, true);
+}
+
+static void apple_soc_cpufreq_s2idle_each(int (*fn)(struct cpufreq_policy *policy))
+{
+	unsigned int cpu;
+
+	if (!apple_soc_cpufreq_s2idle())
+		return;
+
+	guard(cpus_read_lock)();
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+
+		if (!policy)
+			continue;
+		/* A failure costs power or time, not the sleep. */
+		if (policy->cpu == cpu && policy->suspend_freq && fn(policy))
+			pr_warn("apple-cpufreq: CPU%u's cluster did not change state for the sleep\n",
+				cpu);
+		cpufreq_cpu_put(policy);
+	}
+}
+
+static int apple_soc_cpufreq_s2idle_suspend_noirq(struct device *dev)
+{
+	apple_soc_cpufreq_s2idle_each(apple_soc_cpufreq_s2idle_enter);
+	return 0;
+}
+
+static int apple_soc_cpufreq_s2idle_resume_noirq(struct device *dev)
+{
+	apple_soc_cpufreq_s2idle_each(apple_soc_cpufreq_s2idle_exit);
+	return 0;
+}
+
+static const struct dev_pm_ops apple_soc_cpufreq_s2idle_pm_ops = {
+	.suspend_noirq	= pm_sleep_ptr(apple_soc_cpufreq_s2idle_suspend_noirq),
+	.resume_noirq	= pm_sleep_ptr(apple_soc_cpufreq_s2idle_resume_noirq),
+};
+
+static int apple_soc_cpufreq_s2idle_probe(struct platform_device *pdev)
+{
+	return 0;
+}
+
+static struct platform_driver apple_soc_cpufreq_s2idle_driver = {
+	.driver = {
+		.name			= "apple-cpufreq-s2idle",
+		.pm			= &apple_soc_cpufreq_s2idle_pm_ops,
+		.suppress_bind_attrs	= true,
+	},
+};
+
+/* Without the device, suspend-to-idle takes the suspend frequency throughout. */
+static void __init apple_soc_cpufreq_s2idle_register(void)
+{
+	struct platform_device *pdev;
+
+	pdev = platform_create_bundle(&apple_soc_cpufreq_s2idle_driver,
+				      apple_soc_cpufreq_s2idle_probe,
+				      NULL, 0, NULL, 0);
+	if (IS_ERR(pdev)) {
+		pr_warn("apple-cpufreq: no suspend-to-idle device (%pe)\n", pdev);
+		return;
+	}
+	apple_soc_cpufreq_s2idle_pdev = pdev;
+	apple_soc_cpufreq_s2idle_hooked = true;
+}
+
+static void apple_soc_cpufreq_s2idle_unregister(void)
+{
+	if (!apple_soc_cpufreq_s2idle_hooked)
+		return;
+	apple_soc_cpufreq_s2idle_hooked = false;
+	platform_device_unregister(apple_soc_cpufreq_s2idle_pdev);
+	platform_driver_unregister(&apple_soc_cpufreq_s2idle_driver);
+}
+
 static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
@@ -1961,53 +2145,12 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		spin_unlock_bh(&fd->lock);
 	}
 
-	if (priv->info->verify_transition) {
-		int pstate = apple_soc_cpufreq_drain(priv);
-		unsigned int old_freq, freq;
-		unsigned long flags;
-
-		if (policy->suspend_freq && policy->freq_table) {
-			int idx = cpufreq_table_find_index_h(policy,
-							     policy->suspend_freq,
-							     false);
-			if (idx >= 0)
-				pstate = policy->freq_table[idx].driver_data;
-		}
-		raw_spin_lock_irqsave(&priv->lock, flags);
-		if (pstate < 0)
-			pstate = priv->expected_pstate;
-		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
-		old_freq = apple_soc_cpufreq_state_freq(priv, priv->expected_pstate);
-		raw_spin_unlock_irqrestore(&priv->lock, flags);
-
-		ret = apple_soc_cpufreq_set_pstate(priv, pstate);
-		if (ret) {
-			if (policy->suspend_freq) {
-				raw_spin_lock_irqsave(&priv->lock, flags);
-				apple_soc_cpufreq_publish_cur(priv,
-							      priv->expected_pstate,
-							      false);
-				raw_spin_unlock_irqrestore(&priv->lock, flags);
-			}
-			apple_fast_die_resume(fd);
-			return ret;
-		}
-		freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
-		if (policy->suspend_freq && freq && freq != old_freq) {
-			struct cpufreq_freqs freqs = {
-				.old = old_freq ?: READ_ONCE(policy->cur),
-				.new = freq,
-			};
-
-			cpufreq_freq_transition_begin(policy, &freqs);
-			cpufreq_freq_transition_end(policy, &freqs, 0);
-		} else if (freq) {
-			apple_soc_cpufreq_record_cur(policy, freq, true);
-		}
-		return 0;
-	}
-
-	ret = cpufreq_generic_suspend(policy);
+	if (policy->suspend_freq && apple_soc_cpufreq_s2idle())
+		ret = apple_soc_cpufreq_sleep_freq(policy, policy->max, true);
+	else if (priv->info->verify_transition)
+		ret = apple_soc_cpufreq_sleep_freq(policy, policy->suspend_freq, true);
+	else
+		ret = cpufreq_generic_suspend(policy);
 	if (ret)
 		apple_fast_die_resume(fd);
 	return ret;
@@ -3086,12 +3229,14 @@ static int __init apple_soc_cpufreq_module_init(void)
 	}
 
 	apple_soc_cpufreq_park_register();
+	apple_soc_cpufreq_s2idle_register();
 	return 0;
 }
 module_init(apple_soc_cpufreq_module_init);
 
 static void __exit apple_soc_cpufreq_module_exit(void)
 {
+	apple_soc_cpufreq_s2idle_unregister();
 	/* Before the policies go: ->exit() restores a parked cluster. */
 	apple_soc_cpufreq_park_unregister();
 	cpufreq_unregister_driver(&apple_soc_cpufreq_driver);
