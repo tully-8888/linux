@@ -2059,6 +2059,17 @@ static bool dcp_hdmi_converter_down(struct apple_dcp *dcp)
 	return changed;
 }
 
+/*
+ * Suspend-to-idle stops the power-down delay with the other link work. An HDMI
+ * output unplugged just before the sleep would keep its converter powered until
+ * the wake, so power it down now if no display is there.
+ */
+void dcp_fabric_hdmi_converter_s2idle_off(struct apple_dcp *dcp)
+{
+	if (dcp_hdmi_converter_managed(dcp) && dcp_hdmi_converter_down(dcp))
+		dev_dbg(dcp->dev, "HDMI: no display, converter powered down for the sleep\n");
+}
+
 static void dcp_hdmi_converter_off_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
