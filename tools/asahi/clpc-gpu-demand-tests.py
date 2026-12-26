@@ -374,8 +374,10 @@ def main():
         'static bool apple_clpc_power_limited(',
         'static bool apple_clpc_board_limited(',
         'static bool apple_clpc_adapter_limited(',
+        'static bool apple_clpc_power_idle_poll(',
         'static unsigned long apple_clpc_slow_delay(',
         'static unsigned int apple_clpc_cpu_state(',
+        'static unsigned int apple_clpc_cpu_quarter(',
         'static unsigned int apple_clpc_busy_since(',
         'static void apple_clpc_cluster_step(',
         'static unsigned long apple_clpc_idle_step(',
@@ -406,7 +408,13 @@ struct timer_list { unsigned long expires; };
 #define per_cpu_ptr(p, cpu) (&(p)[cpu])
 #define NR_CPUS 2
 #define for_each_cpu(cpu, m) for ((cpu) = 0; (cpu) < NR_CPUS; (cpu)++) if (((m)[0] >> (cpu)) & 1)
-#define cpu_online(cpu) ((void)(cpu), true)
+static const unsigned long online_cpus = (1UL << NR_CPUS) - 1;
+#define cpu_online_mask (&online_cpus)
+#define cpu_online(cpu) ((online_cpus >> (cpu)) & 1UL)
+#define cpumask_available(mask) true
+#define cpumask_empty(mask) (!*(mask))
+#define cpumask_intersects(a, b) (*(a) & *(b))
+#define tick_nohz_full_enabled() false
 #define div64_u64(a, b) ((a) / (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 // Per-CPU wall and idle clocks in microseconds, and the CPU a timer runs on.
@@ -470,7 +478,8 @@ struct apple_clpc_cluster {
  u32 capacity_dmips;
  unsigned int busy, streak, level;
  unsigned int request[APPLE_CLPC_RAILS];
- unsigned int max_khz;
+ unsigned int max_khz, top_khz;
+ bool at_limit;
  unsigned int adapter_khz;
 };
 // cpufreq QoS stand-ins: one policy, the last requested minimum is recorded.
@@ -528,7 +537,8 @@ struct apple_clpc {
  bool low_power;
  bool has_all_core;
  unsigned int low_power_khz;
- unsigned int low_power_mw;
+ unsigned int low_power_mw, low_power_gpu_cap_mw;
+ bool gpu_power_cap;
  unsigned int adapter_gpu_cap_mw;
  unsigned long power_next, adapter_next;
  void *smc_np;
@@ -1583,8 +1593,8 @@ int main(void) {
                                                          '\tgpu->active = active;\n\tif (!active)\n\t\tgpu->busy_valid = false;\n')),
             ('gpu-busy-without-dt', code.replace('bool has_busy = hw->gpu_busy[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1];',
                                                  'bool has_busy = true;')),
-            ('board-ceiling-deferrable', code.replace('if (apple_clpc_board_limited(clpc) || apple_clpc_power_limited(clpc))',
-                                                      'if ((false && apple_clpc_board_limited(clpc)) || apple_clpc_power_limited(clpc))')),
+            ('board-ceiling-deferrable', code.replace('if (apple_clpc_board_limited(clpc) ||',
+                                                      'if ((false && apple_clpc_board_limited(clpc)) ||')),
             ('retain-at-idle', code.replace('vote->state = 0;', '')),
             ('dt-state-unchecked', code.replace('if (state > top || state > 15)', 'if ((void)top, false)')),
             ('dt-rail-bound-unchecked', code.replace('if (state > top || state > 15)', 'if ((void)top, state > 15)')),
