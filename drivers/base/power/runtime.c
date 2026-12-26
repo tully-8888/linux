@@ -704,6 +704,10 @@ static int rpm_suspend(struct device *dev, int rpmflags)
 
  no_callback:
 	__update_runtime_status(dev, RPM_SUSPENDED);
+	if (dev->power.domain_suspended) {
+		/* Publish the status before genpd_dev_suspended() sees the marker clear. */
+		smp_store_release(&dev->power.domain_suspended, false);
+	}
 	pm_runtime_deactivate_timer(dev);
 
 	if (dev->parent) {

@@ -730,6 +730,8 @@ struct pm_subsys_data {
  *   autosuspend rather than a normal suspend when the timer expires.
  * @memalloc_noio: Indicates memory allocation during runtime PM transitions
  *   must avoid I/O (GFP_NOIO).
+ * @domain_suspended: The PM domain has stopped this device, pending
+ *   publication of RPM_SUSPENDED by the runtime PM core.
  * @links_count: Number of device links that require runtime PM coordination.
  * @request: Type of pending runtime PM request (valid if request_pending is
  *   set).
@@ -806,6 +808,7 @@ struct dev_pm_info {
 	bool			use_autosuspend:1;
 	bool			timer_autosuspends:1;
 	bool			memalloc_noio:1;
+	bool			domain_suspended;
 	unsigned int		links_count;
 	enum rpm_request	request;
 	enum rpm_status		runtime_status;
