@@ -124,6 +124,7 @@ int dcp_v27_late_arm(void *data);
 int dcp_v27_late_check(void *data, bool committed);
 int dcp_v27_late_stop(void *data);
 int dcp_v27_late_disarm(void *data, bool stopped);
+int dcp_v27_sleep_restart(struct apple_dcp *dcp);
 int dcp_v27_sleep_register(struct apple_dcp *dcp, struct dcp_v27_sleep *s);
 #endif
 

@@ -2056,7 +2056,7 @@ int dcp_v27_sleep_suspend(struct apple_dcp *dcp)
 	return ret;
 }
 
-static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
+VISIBLE_IF_KUNIT int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	int ret;
