@@ -3131,6 +3131,45 @@ static void apple_clpc_slow_delay_test(struct kunit *test)
 	clpc->power_next = now + power_max;
 	clpc->adapter_next = now + adapter_max;
 	KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), power_max);
+
+	/*
+	 * With per-CPU idle burst timers armed and every cluster already at
+	 * its low-power ceiling (nothing stepped down and GPU idle), the 100 ms
+	 * low-power poll stops at idle and defers to any active adapter cap.
+	 */
+	if (!tick_nohz_full_enabled()) {
+		struct apple_clpc_gpu gpu = {};
+
+		clpc->idle_timers = alloc_percpu(struct apple_clpc_idle_timer);
+		KUNIT_ASSERT_NOT_NULL(test, clpc->idle_timers);
+		clpc->clusters[0].top_khz = 2880000;
+		clpc->clusters[0].max_khz = 2880000;
+		clpc->clusters[1].top_khz = 2964000;
+		clpc->clusters[1].max_khz = 2964000;
+		clpc->gpu = &gpu;
+		clpc->gpu_power_cap = true;
+		clpc->low_power_gpu_cap_mw = 30000;
+
+		/* Settled low-power idle defers to adapter cap (1000 ms) or 0. */
+		KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), adapter_max);
+		clpc->adapter_gpu_cap_mw = 0;
+		KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), 0UL);
+
+		/* A stepped-down CPU cluster keeps 100 ms polling to restore it. */
+		clpc->clusters[1].max_khz = 2652000;
+		KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), power_max);
+		clpc->clusters[1].max_khz = 2964000;
+
+		/* A stepped-down GPU cap or active GPU keeps 100 ms polling. */
+		clpc->low_power_gpu_cap_mw = 22500;
+		KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), power_max);
+		clpc->low_power_gpu_cap_mw = 30000;
+		gpu.active = true;
+		KUNIT_EXPECT_EQ(test, apple_clpc_slow_delay(clpc, now), power_max);
+
+		free_percpu(clpc->idle_timers);
+		clpc->idle_timers = NULL;
+	}
 }
 
 static void apple_clpc_slow_idle_queue_test(struct kunit *test)

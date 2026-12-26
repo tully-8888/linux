@@ -1593,6 +1593,42 @@ static void apple_clpc_cancel_slow_work_sync(struct apple_clpc *clpc)
 }
 
 /*
+ * Whether the low-power package power loop needs timed idle polling while the
+ * fast 4 ms PMC path is idle: true when no per-CPU idle burst timers exist to
+ * wake sampling, while GPU work is active, or while any online cluster or the
+ * GPU low-power cap is stepped down (or not yet applied) and needs periodic
+ * power readings to restore.
+ */
+static bool apple_clpc_power_idle_poll(const struct apple_clpc *clpc)
+{
+	unsigned int i;
+
+	if (!apple_clpc_power_limited(clpc))
+		return false;
+	if (!clpc->idle_timers || tick_nohz_full_enabled())
+		return true;
+	if (clpc->gpu) {
+		if (READ_ONCE(clpc->gpu->active))
+			return true;
+		if (clpc->gpu_power_cap &&
+		    clpc->low_power_gpu_cap_mw != clpc->low_power_mw)
+			return true;
+	}
+	if (!clpc->nr_clusters)
+		return true;
+	for (i = 0; i < clpc->nr_clusters; i++) {
+		const struct apple_clpc_cluster *cl = &clpc->clusters[i];
+
+		if (cpumask_available(cl->cpus) && !cpumask_empty(cl->cpus) &&
+		    !cpumask_intersects(cl->cpus, cpu_online_mask))
+			continue;
+		if (!cl->top_khz || cl->max_khz != cl->top_khz)
+			return true;
+	}
+	return false;
+}
+
+/*
  * Delay until the next slow-cadence power, board, or adapter limiter deadline
  * when the fast 4 ms PMC path is idle, or 0 when no slow limiter needs timed
  * polling.
@@ -1602,7 +1638,7 @@ static unsigned long apple_clpc_slow_delay(const struct apple_clpc *clpc,
 {
 	unsigned long target, max_delay;
 
-	if (apple_clpc_board_limited(clpc) || apple_clpc_power_limited(clpc)) {
+	if (apple_clpc_board_limited(clpc) || apple_clpc_power_idle_poll(clpc)) {
 		target = clpc->power_next;
 		max_delay = max(msecs_to_jiffies(APPLE_CLPC_POWER_MS), 1UL);
 	} else if (apple_clpc_adapter_limited(clpc)) {
