@@ -146,6 +146,54 @@ static void die_test_sensor(struct macsmc_hwmon_sensor *sensor, smc_key key)
 	sensor->die = true;
 }
 
+static void macsmc_hwmon_test_reporting_cache(struct kunit *test)
+{
+	struct macsmc_hwmon_sensor sensor = {};
+	struct macsmc_temp_sample sample = {};
+	struct macsmc_hwmon *hwmon;
+	long value;
+
+	hwmon = kunit_kzalloc(test, sizeof(*hwmon), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwmon);
+	hwmon->smc = kunit_kzalloc(test, sizeof(*hwmon->smc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwmon->smc);
+	hwmon->temp.sensors = &sensor;
+	hwmon->temp.count = 1;
+	hwmon->samples = &sample;
+	die_test_sensor(&sensor, _SMC_KEY("Tp0n"));
+	sensor.die = false;
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+
+	die_test_opt_err = 0;
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_temp(hwmon, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 40000);
+	KUNIT_ASSERT_GT(test, sample.expires, 0);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_temp(hwmon, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 40000);
+
+	sensor.die = true;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_temp(hwmon, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 50000);
+	sensor.die = false;
+	sensor.gpu_die = true;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_temp(hwmon, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 50000);
+	sensor.gpu_die = false;
+	sensor.guard = true;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_temp(hwmon, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 50000);
+	sensor.guard = false;
+
+	sample.expires = ktime_get();
+	die_test_opt_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_temp(hwmon, 0, &value), -ETIMEDOUT);
+	die_test_opt_err = 0;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_temp(hwmon, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 50000);
+}
+
 static void macsmc_hwmon_test_group_members(struct kunit *test)
 {
 	struct macsmc_hwmon_die_group groups[2] = {};
@@ -694,6 +742,23 @@ static struct macsmc_hwmon *hwmon_test_channels(struct kunit *test, struct hwmon
 	return hwmon;
 }
 
+static void macsmc_hwmon_test_reporting_resume(struct kunit *test)
+{
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct macsmc_hwmon *hwmon = hwmon_test_channels(test, bus);
+	unsigned int count = hwmon->temp.count;
+
+	KUNIT_ASSERT_GT(test, count, 0);
+	hwmon->samples = kunit_kcalloc(test, count, sizeof(*hwmon->samples), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwmon->samples);
+	mutex_init(&hwmon->fan.lock);
+	mutex_init(&hwmon->die_lock);
+	dev_set_drvdata(hwmon->dev, hwmon);
+	hwmon->samples[count - 1].expires = KTIME_MAX;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_resume(hwmon->dev), 0);
+	KUNIT_EXPECT_EQ(test, hwmon->samples[count - 1].expires, 0);
+}
+
 /* apple,gpu-die-keys marks the channels of the keys that are here, once each. */
 static void macsmc_hwmon_test_gpu_die_keys(struct kunit *test)
 {
@@ -942,11 +1007,13 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_cell_voltage),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
 	KUNIT_CASE(macsmc_hwmon_test_gpu_die_keys),
+	KUNIT_CASE(macsmc_hwmon_test_reporting_resume),
 #endif
 #if IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 	KUNIT_CASE(macsmc_hwmon_test_keys_64bit),
 #endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
+	KUNIT_CASE(macsmc_hwmon_test_reporting_cache),
 	KUNIT_CASE(macsmc_hwmon_test_group_members),
 	KUNIT_CASE(macsmc_hwmon_test_group_read),
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),

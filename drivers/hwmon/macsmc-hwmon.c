@@ -29,6 +29,7 @@
 #include <linux/delay.h>
 #include <linux/hwmon.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
@@ -228,6 +229,11 @@ struct macsmc_hwmon_fans {
 	struct delayed_work watch;
 };
 
+struct macsmc_temp_sample {
+	ktime_t expires;
+	long value;
+};
+
 struct macsmc_hwmon {
 	struct device *dev;
 	struct apple_smc *smc;
@@ -236,6 +242,8 @@ struct macsmc_hwmon {
 	/* Chip + sensor types + NULL */
 	const struct hwmon_channel_info *channel_infos[1 + NUM_SENSOR_TYPES + 1];
 	struct macsmc_hwmon_sensors temp;
+	/* Reporting-only samples, serialised by the hwmon core. */
+	struct macsmc_temp_sample *samples;
 	/* Reporting channels follow all physical temperature channels. */
 	struct macsmc_hwmon_die_group *groups;
 	unsigned int group_count;
@@ -1855,6 +1863,37 @@ static int macsmc_hwmon_read_group(struct apple_smc *smc,
 	return 0;
 }
 
+/*
+ * Coalesce bursts of userspace reads of discovered temperatures. Never
+ * cache a thermal input, a fan guard or a powered-down placeholder.
+ * Group and zone callbacks read their keys directly.
+ */
+static int macsmc_hwmon_read_temp(struct macsmc_hwmon *hwmon, int channel, long *val)
+{
+	struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[channel];
+	struct macsmc_temp_sample *sample;
+	ktime_t now;
+	int ret;
+
+	if (!hwmon->samples || sensor->die || sensor->gpu_die || sensor->guard ||
+	    sensor->has_no_data_below)
+		return macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, val);
+
+	sample = &hwmon->samples[channel];
+	now = ktime_get();
+	if (ktime_before(now, sample->expires)) {
+		*val = sample->value;
+		return 0;
+	}
+
+	ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, val);
+	if (!ret && *val >= MACSMC_DIE_MIN_MC && *val <= MACSMC_DIE_MAX_MC) {
+		sample->value = *val;
+		sample->expires = ktime_add_ms(now, MACSMC_DIE_CACHE_MS);
+	}
+	return ret;
+}
+
 static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			     u32 attr, int channel, long *val)
 {
@@ -1883,7 +1922,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			*val = macsmc_hwmon_guard_release(hwmon);
 			return 0;
 		}
-		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, val);
+		ret = macsmc_hwmon_read_temp(hwmon, channel, val);
 		/* A powered-down sensor's placeholder is not a temperature. */
 		if (!ret && sensor->has_no_data_below && *val < sensor->no_data_below)
 			ret = -ENODATA;
@@ -3857,6 +3896,11 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 		macsmc_hwmon_fans_init_user_control(hwmon);
 	}
 
+	/* A failed cache allocation just leaves reporting uncached. */
+	if (!hwmon->register_thermal_zones && hwmon->temp.count)
+		hwmon->samples = devm_kcalloc(hwmon->dev, hwmon->temp.count,
+					      sizeof(*hwmon->samples), GFP_KERNEL);
+
 	macsmc_hwmon_parse_gpu_die_keys(hwmon);
 	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);
@@ -3960,6 +4004,12 @@ static int macsmc_hwmon_suspend(struct device *dev)
 static int macsmc_hwmon_resume(struct device *dev)
 {
 	struct macsmc_hwmon *hwmon = dev_get_drvdata(dev);
+
+	if (hwmon->samples) {
+		guard(hwmon_lock)(hwmon->hwmon_dev);
+
+		memset(hwmon->samples, 0, sizeof(*hwmon->samples) * hwmon->temp.count);
+	}
 
 	scoped_guard(mutex, &hwmon->die_lock)
 		hwmon->die_cache_valid = false;
