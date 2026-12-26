@@ -598,11 +598,10 @@ impl Control {
         if s.buffer_on {
             return Err(EBUSY);
         }
-        if self.rate_hz.xchg(hz, Relaxed) == hz || !s.active {
+        if self.rate_hz.xchg(hz, Relaxed) == hz || s.run_state != RunState::Running {
             return Ok(());
         }
-        self.stop_reports()?;
-        s.active = false;
+        s.record_stop(self.stop_reports())?;
         self.sync_locked(&mut s)
     }
 
@@ -649,11 +648,9 @@ impl Control {
             self.batch.store(1, Relaxed);
         }
         // Reports that run for a direct read come one at a time.
-        let ret = if on && s.active && self.batch.load(Relaxed) > 1 {
-            self.stop_reports().and_then(|()| {
-                s.active = false;
-                self.sync_locked(&mut s)
-            })
+        let ret = if on && s.run_state == RunState::Running && self.batch.load(Relaxed) > 1 {
+            s.record_stop(self.stop_reports())
+                .and_then(|()| self.sync_locked(&mut s))
         } else {
             self.sync_locked(&mut s)
         };
