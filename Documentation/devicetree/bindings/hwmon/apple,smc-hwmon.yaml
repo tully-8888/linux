@@ -69,6 +69,20 @@ properties:
       apple,no-data-below-millicelsius adds no channel; that child supplies
       the zone, and its readings below the threshold are left out of it.
 
+  apple,gpu-die-keys:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    maxItems: 64
+    items:
+      pattern: "^[A-Za-z0-9]{4}$"
+    description:
+      SMC FourCC keys of the temperature sensors on the GPU part of the SoC die.
+      The hottest reading supplies the macsmc_gpu_die thermal zone, which lets a
+      GPU driver tell its own heat from that of the rest of the SoC. Each key
+      names a temperature channel that exists already, a temperature-* child or
+      with apple,discover-temperatures a discovered one, and adds none. Keys
+      absent from the running firmware are skipped.
+
   apple,soc-die-fan-trip-millicelsius:
     maxItems: 1
     description:
