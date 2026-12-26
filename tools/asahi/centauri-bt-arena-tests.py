@@ -66,6 +66,7 @@ struct cen_bt {
     int fault_work;
     bool hci_registered, ipc_requested, asleep, sleep_registered;
     bool transport_paused, transport_sleep_sent;
+    bool rpm_enabled, rpm_probe_put, rpm_open_held, rpm_quiesce_held;
     int suspend_error;
 };
 static struct cen_bt *active;
@@ -73,6 +74,8 @@ static int config_error, pending, command, saves, save_error, requests, recovery
 static int unregisters, closes, hci_frees, arena_frees, irq_frees;
 static int owner_unregisters, handoffs, fallbacks, transport_sleeps, transport_wakes;
 static int transport_sleep_error, transport_wake_error;
+static int rpm_usage, rpm_resume_error;
+static bool rpm_allowed, rpm_autosuspend, rpm_d3cold_disabled;
 static unsigned int bar_exec, bar_ipc;
 static void *handed_arena;
 static uintptr_t handed_dma;
@@ -145,6 +148,26 @@ static void pci_clear_master(struct pci_dev *p) {
     assert(p == active->pdev);
     command &= ~PCI_COMMAND_MASTER;
 }
+static void pci_set_master(struct pci_dev *p) {
+    assert(p == active->pdev);
+    command |= PCI_COMMAND_MASTER;
+}
+static void pci_d3cold_enable(struct pci_dev *p) { (void)p; rpm_d3cold_disabled = false; }
+static void pm_runtime_dont_use_autosuspend(struct device *dev) { (void)dev; rpm_autosuspend = false; }
+static void pm_runtime_forbid(struct device *dev) {
+    (void)dev;
+    if (rpm_allowed) { rpm_allowed = false; rpm_usage++; }
+}
+static void pm_runtime_get_noresume(struct device *dev) { (void)dev; rpm_usage++; }
+static void pm_runtime_put_noidle(struct device *dev) { (void)dev; rpm_usage--; }
+static void pm_runtime_put_autosuspend(struct device *dev) { (void)dev; rpm_usage--; }
+static int pm_runtime_resume_and_get(struct device *dev) {
+    (void)dev;
+    if (rpm_resume_error)
+        return rpm_resume_error;
+    rpm_usage++;
+    return 0;
+}
 static void dma_free_coherent(struct device *dev, int size, void *cpu, uintptr_t dma) {
     assert(dev == &active->pdev->dev && size == CEN_ARENA_SIZE);
     assert(cpu == active->arena && dma == active->dma && cpu && dma);
@@ -203,6 +226,8 @@ static void reset(void) {
     sleep_reboot = true;
     id_error = 0;
     pm_suspend_target_state = PM_SUSPEND_ON;
+    rpm_usage = 2; rpm_resume_error = 0;
+    rpm_allowed = rpm_autosuspend = rpm_d3cold_disabled = false;
 }
 static void stopped(void) {
     assert(cen_quiesce(&bt) == 0);
@@ -348,6 +373,12 @@ int main(void) {
     /* A published arena cannot be reclaimed by a local-only detach. */
     reset();
     assert(cen_stop(&bt) == -EBUSY && bt.arena && arena_frees == 0);
+    /* Runtime PM suspends only when HCI is closed and wakes cleanly. */
+    reset(); bt.bar = (void *)0x3000;
+    assert(cen_runtime_suspend(&dev.dev) == -EBUSY && !bt.transport_sleep_sent);
+    bt.running = false;
+    assert(cen_runtime_suspend(&dev.dev) == 0 && bt.transport_sleep_sent && transport_sleeps == 1);
+    assert(cen_runtime_resume(&dev.dev) == 0 && !bt.transport_sleep_sent && transport_wakes == 1);
     puts("Centauri Bluetooth ownership fault injection: PASS");
     return 0;
 }
@@ -377,7 +408,21 @@ struct pci_host_bridge { struct device dev; };
 #define INIT_WORK(work, fn) (*(work) = 0)
 #define INIT_DELAYED_WORK(work, fn) (*(work) = 0)
 #define SET_HCIDEV_DEV(hdev, dev) ((void)(hdev), (void)(dev))
+#define DPM_FLAG_NO_DIRECT_COMPLETE 1
 #define dev_err_probe(dev, error, ...) (error)
+static void pci_d3cold_disable(struct pci_dev *p) { (void)p; rpm_d3cold_disabled = true; }
+static void dev_pm_set_driver_flags(struct device *dev, unsigned int flags) {
+    (void)dev; (void)flags;
+}
+static void pm_runtime_set_autosuspend_delay(struct device *dev, int delay) {
+    (void)dev; (void)delay;
+}
+static void pm_runtime_use_autosuspend(struct device *dev) { (void)dev; rpm_autosuspend = true; }
+static void pm_runtime_allow(struct device *dev) {
+    (void)dev;
+    if (!rpm_allowed) { rpm_allowed = true; rpm_usage--; }
+}
+static void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; }
 static const int cen_sleep_ops;
 static struct device host_parent;
 static struct pci_host_bridge host = { .dev.parent = &host_parent };
@@ -454,19 +499,27 @@ int main(void) {
     for (unsigned int i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
         probe_register_result = ids[i];
         unregisters = hci_frees = closes = irq_frees = 0;
+        rpm_usage = 2; rpm_allowed = rpm_autosuspend = rpm_d3cold_disabled = false;
         assert(cen_probe(&dev, NULL) == 0);
         assert(bt.hci_registered && probe_hci_registered && bt.hdev == &probe_hdev);
         assert(probe_hdev.wakeup == cen_hci_wakeup);
+        assert(bt.rpm_enabled && rpm_allowed && rpm_autosuspend && rpm_d3cold_disabled);
+        assert(rpm_usage == 0);
         assert(unregisters == 0 && hci_frees == 0);
         assert(cen_hci_open(bt.hdev) == 0);
+        assert(rpm_usage == 1 && bt.rpm_open_held);
         assert(cen_quiesce(&bt) == 0);
         assert(cen_quiesce(&bt) == 0);
         assert(unregisters == 1 && hci_frees == 1 && !probe_hci_registered);
+        cen_rpm_disable(&bt);
+        assert(rpm_usage == 2 && !rpm_allowed && !rpm_autosuspend && !rpm_d3cold_disabled);
     }
     probe_register_result = -ENOSPC;
     unregisters = hci_frees = owner_unregisters = requests = recovery_error = 0;
+    rpm_usage = 2; rpm_allowed = rpm_autosuspend = rpm_d3cold_disabled = false;
     assert(cen_probe(&dev, NULL) == -ENOSPC);
     assert(!bt.hci_registered && !probe_hci_registered && !bt.hdev);
+    assert(rpm_usage == 2 && !rpm_allowed && !rpm_autosuspend && !rpm_d3cold_disabled);
     assert(unregisters == 0 && hci_frees == 1);
     assert(owner_unregisters == 1 && requests == 1 && recovery_error == -ENOSPC);
     assert(handoffs == 1 && handed_arena == probe_arena && handed_dma == 0x2000);
@@ -501,8 +554,10 @@ def main():
     source = SOURCE.read_text()
     helpers = "\n".join(function(source, name) for name in (
         "cen_hci_open", "cen_quiesce", "cen_dma_stopped", "cen_release",
-        "cen_retained", "cen_stop", "cen_pci_id", "cen_host_sleep_ready",
-        "cen_host_sleep", "cen_host_wake", "cen_suspend", "cen_resume", "cen_remove"))
+        "cen_retained", "cen_stop", "cen_rpm_disable", "cen_pci_id",
+        "cen_host_sleep_ready", "cen_host_sleep", "cen_host_wake",
+        "cen_suspend", "cen_resume", "cen_runtime_suspend",
+        "cen_runtime_resume", "cen_remove"))
     with tempfile.TemporaryDirectory(prefix="centauri-bt-test-") as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
@@ -523,7 +578,7 @@ def main():
         print(result.stdout, end='')
         probe_helpers = "\n".join(function(source, name) for name in (
             'cen_hci_open', 'cen_quiesce', 'cen_dma_stopped', 'cen_release',
-            'cen_stop', 'cen_probe'))
+            'cen_stop', 'cen_rpm_disable', 'cen_probe'))
         # Shared stub definitions also serve the ownership helpers; the full
         # probe's unused kernel callback arguments are normal production code.
         probe_flags = ('-Wno-unused-parameter', '-Wno-unused-function')
