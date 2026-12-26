@@ -9712,6 +9712,28 @@ compute_energy(struct energy_env *eenv, struct perf_domain *pd,
 }
 
 /*
+ * True when only one performance domain has the capacity for @util_min. Energy
+ * then has no domain to choose for the task. It would only compare prev_cpu
+ * with the CPU with the most spare capacity next to it, and because
+ * uclamp_min sets the same OPP for both, prev_cpu wins that tie even when it
+ * is busy and its neighbours are idle.
+ */
+static bool uclamp_min_fits_one_pd(struct perf_domain *pd, unsigned long util_min)
+{
+	int nr_fits = 0;
+
+	if (!util_min)
+		return false;
+
+	for (; pd; pd = pd->next) {
+		if (arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd))) >= util_min)
+			nr_fits++;
+	}
+
+	return nr_fits == 1;
+}
+
+/*
  * find_energy_efficient_cpu(): Find most energy-efficient target CPU for the
  * waking task. find_energy_efficient_cpu() looks for the CPU with maximum
  * spare capacity in each performance domain and uses it as a potential
@@ -9767,6 +9789,10 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
 
 	pd = rcu_dereference_all(rd->pd);
 	if (!pd)
+		return target;
+
+	/* Leave a task that is hinted to one domain to the idle CPU search. */
+	if (uclamp_min_fits_one_pd(pd, p_util_min))
 		return target;
 
 	/*
