@@ -1509,10 +1509,37 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 	    priv->waited || !priv->policy ||
 	    !READ_ONCE(priv->policy->fast_switch_enabled) ||
 	    priv->pending_pstate >= 0 ||
-	    priv->expected_pstate == priv->park_pstate ||
 	    !apple_soc_cpufreq_park_allowed(priv) ||
 	    (from_verify && hrtimer_is_queued(&priv->verify_timer)))
 		return;
+
+	/*
+	 * At the lowest state only the lazy verification is left to do.
+	 * Retain the timer for a busy or refused request, a failure report
+	 * or a restore dwell. Refresh only the local deadline, since a
+	 * remote clockevent may still fire.
+	 */
+	if (priv->expected_pstate == priv->park_pstate) {
+		ktime_t expires;
+
+		if (from_verify || priv->verify_from_restore ||
+		    priv->park_unreported || priv->failure_unreported ||
+		    !hrtimer_is_queued(&priv->verify_timer))
+			return;
+
+		reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
+		if ((reg & APPLE_DVFS_CMD_BUSY) ||
+		    FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
+			return;
+
+		expires = hrtimer_get_expires(&priv->verify_timer);
+		if (hrtimer_try_to_cancel(&priv->verify_timer) > 0 &&
+		    cpumask_test_cpu(self, &priv->park_cpus) &&
+		    READ_ONCE(*per_cpu_ptr(priv->park_next, self)) == expires)
+			WRITE_ONCE(*per_cpu_ptr(priv->park_next, self),
+				   apple_cpuidle_next_hrtimer());
+		return;
+	}
 
 	now = ktime_get();
 

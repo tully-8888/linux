@@ -35,6 +35,7 @@ struct apple_cpuidle_park_ops {
 int apple_cpuidle_set_park_ops(const struct apple_cpuidle_park_ops *ops);
 void apple_cpuidle_clear_park_ops(const struct apple_cpuidle_park_ops *ops);
 void apple_cpuidle_park_sync(const struct cpumask *cpus);
+ktime_t apple_cpuidle_next_hrtimer(void);
 #else
 static inline int apple_cpuidle_set_park_ops(const struct apple_cpuidle_park_ops *ops)
 {
@@ -47,6 +48,11 @@ static inline void apple_cpuidle_clear_park_ops(const struct apple_cpuidle_park_
 
 static inline void apple_cpuidle_park_sync(const struct cpumask *cpus)
 {
+}
+
+static inline ktime_t apple_cpuidle_next_hrtimer(void)
+{
+	return 0;
 }
 #endif
 

@@ -2593,6 +2593,40 @@ static void cft_expect_no_park(struct kunit *test, struct cft_ctx *ctx,
 	cft_park_wake(ctx);
 }
 
+/* A settled request for the lowest state needs neither a park nor a wake. */
+static void cft_test_park_verify_lowest(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_park_setup(test);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned long flags;
+	unsigned int freq;
+	bool queued;
+
+	cft_pin_cpu0(test);
+	local_irq_save(flags);
+	freq = apple_soc_cpufreq_lazy_request(ctx->policy, 0);
+	queued = hrtimer_is_queued(&priv->verify_timer);
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, hrtimer_get_expires(&priv->verify_timer), S64_MAX);
+	KUNIT_EXPECT_FALSE(test, cft_thaw(ctx, flags));
+	KUNIT_EXPECT_TRUE(test, queued);
+	KUNIT_EXPECT_EQ(test, freq, 600000);
+	KUNIT_EXPECT_EQ(test, priv->parks, 0);
+	cft_park_wake(ctx);
+	cft_park_wake(ctx);
+
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+	local_irq_save(flags);
+	hrtimer_start(&priv->verify_timer, ns_to_ktime(500 * NSEC_PER_USEC),
+		      HRTIMER_MODE_REL_PINNED_HARD);
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
+	KUNIT_EXPECT_TRUE(test, cft_thaw(ctx, flags));
+	cft_set_cmd(ctx->regs, 1);
+	cft_park_wake(ctx);
+	cft_park_wake(ctx);
+}
+
 /* What keeps a cluster from parking; each case alone. */
 static void cft_test_park_conditions(struct kunit *test)
 {
@@ -4181,6 +4215,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_resume),
 	KUNIT_CASE(cft_test_resume_hibernation_scope),
 	KUNIT_CASE(cft_test_park_restore),
+	KUNIT_CASE(cft_test_park_verify_lowest),
 	KUNIT_CASE(cft_test_park_conditions),
 	KUNIT_CASE(cft_test_park_woken_since),
 	KUNIT_CASE(cft_test_park_fast_switch),
