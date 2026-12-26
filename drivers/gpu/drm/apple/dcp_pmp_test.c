@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Included by dcp.c to test PMP stop-confirmation and re-assert error paths. */
+/* Included by dcp.c to test PMP stop-confirmation, re-assert and system suspend paths. */
 #include <kunit/platform_device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
@@ -227,12 +227,94 @@ static void dcp_retained_external_suspend_error_unwinds_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
 }
 
+/* An external DCP that V27 idle gating has powered off, ready for the PM callbacks. */
+static struct apple_dcp *dcp_idle_dark_init(struct kunit *test, suspend_state_t target)
+{
+	struct dcp_pmp_dcp_test_ctx *ctx = dcp_pmp_dcp_init(test, false);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_pmp_restore_pm_state,
+						  (void *)(uintptr_t)pm_suspend_target_state),
+			0);
+	pm_suspend_target_state = target;
+
+	mutex_init(&dcp->ext_idle_lock);
+	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->tb_event_lock);
+	spin_lock_init(&dcp->relink_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->typec_relink_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->link_recovery_wq, dcp_pmp_dcp_noop_work);
+	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, dcp_pmp_dcp_noop_work);
+	INIT_WORK(&dcp->external_stop_work, dcp_pmp_dcp_noop_work);
+	INIT_WORK(&dcp->t8132_port_work, dcp_pmp_dcp_noop_work);
+	INIT_WORK(&dcp->tb_event_work, dcp_pmp_dcp_noop_work);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.external_processor = true;
+	dcp->typec_work_enabled = true;
+	dcp->ext_idle_initialized = true;
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	dcp->ext_idle_v27 = true;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->s2r_fw_down = true;
+	return dcp;
+}
+
+static void dcp_idle_dark_s2idle_stays_off_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = dcp_idle_dark_init(test, PM_SUSPEND_TO_IDLE);
+
+	/* The sleep neither starts its firmware nor powers it up. */
+	KUNIT_ASSERT_EQ(test, dcp_platform_suspend(dcp->dev), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp->typec_work_enabled);
+
+	/* A wake before the DARTs have resumed is refused. */
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(dcp), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+
+	/* The resume leaves it off, with its link work back and wakes allowed. */
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(dcp->dev), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp->typec_work_enabled);
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_held);
+	/* No firmware behind this one: the wake is tried, not refused. */
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(dcp), -ENODEV);
+}
+
+static void dcp_idle_dark_hold_only_s2idle_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = dcp_idle_dark_init(test, PM_SUSPEND_MEM);
+
+	/* The V27 deep sleep has its own late and early stages: no hold. */
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend_v27(dcp, true), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_held);
+
+	/* Off, but not by V27 idle gating: suspend-to-idle starts it, as before. */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	dcp->ext_idle_domains_off = false;
+	KUNIT_EXPECT_NE(test, dcp_platform_suspend(dcp->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_held);
+}
+
 static struct kunit_case dcp_pmp_cases[] = {
 	KUNIT_CASE(dcp_poweroff_timeout_keeps_pmp_vote_test),
 	KUNIT_CASE(dcp_poweron_and_pm_assert_fail_test),
 	KUNIT_CASE(dcp_retained_external_disconnect_idles_pmp_test),
 	KUNIT_CASE(dcp_retained_external_stop_idles_pmp_test),
 	KUNIT_CASE(dcp_retained_external_suspend_error_unwinds_test),
+	KUNIT_CASE(dcp_idle_dark_s2idle_stays_off_test),
+	KUNIT_CASE(dcp_idle_dark_hold_only_s2idle_test),
 	{}
 };
 

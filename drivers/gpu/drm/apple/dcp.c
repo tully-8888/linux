@@ -15395,9 +15395,15 @@ static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake)
 
 /*
  * Disarm and drain idle work before system suspend. When @keep_v27_dark is set
- * (V27 firmware deep sleep), an external DCP already powered off by V27 idle
- * gating keeps its firmware stopped, domains off, and DARTs power-dark across
- * the sleep instead of waking only to be stopped again.
+ * (V27 firmware deep sleep, suspend-to-idle), an external DCP already powered
+ * off by V27 idle gating keeps its firmware stopped, domains off, and DARTs
+ * power-dark across the sleep instead of waking only to be stopped again, or to
+ * run without a display until the wake.
+ *
+ * Suspend-to-idle also holds it: the resume of its DARTs must not land on
+ * running firmware, so no wake is accepted before it. The Thunderbolt driver
+ * already holds new DP tunnels back that long, this covers every other caller.
+ * dcp_ext_idle_held_resume() ends the hold.
  */
 int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
 {
@@ -15409,8 +15415,10 @@ int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
 
 	guard(mutex)(&dcp->ext_idle_lock);
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF) {
-		if (keep_v27_dark && dcp_v27_ext_idle_dark_locked(dcp))
+		if (keep_v27_dark && dcp_v27_ext_idle_dark_locked(dcp)) {
+			dcp->ext_idle_held = pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 			return 0;
+		}
 		return dcp_ext_idle_wake_locked(dcp);
 	}
 	/* Host stop needs every T6041 external pipe accessible. */
@@ -15791,6 +15799,9 @@ static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
 		return -ENODEV;
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
+	/* Off through suspend-to-idle, and its DARTs have not resumed yet. */
+	if (dcp->ext_idle_held)
+		return -EBUSY;
 	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON) {
 		/* Registered as powered off for a firmware sleep: off until that is over. */
 		if (dcp_v27_sleep_active(dcp))
@@ -17165,6 +17176,31 @@ static void dcp_sleep_dp2hdmi_off(struct apple_dcp *dcp)
 	dcp->dp2hdmi_sleep_off = true;
 }
 
+/*
+ * An external DCP that stays powered off through suspend-to-idle: there is no
+ * firmware, link or PHY to look after, only the events that would start it.
+ */
+static void dcp_ext_idle_held_suspend(struct apple_dcp *dcp)
+{
+	dcp_disable_typec_work(dcp, false);
+	if (dcp->hdmi_hpd_irq)
+		disable_irq(dcp->hdmi_hpd_irq);
+	dcp_fabric_hdmi_converter_s2idle_off(dcp);
+}
+
+/* Its DARTs have resumed. A display plugged in during the sleep starts it now. */
+static void dcp_ext_idle_held_resume(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->ext_idle_lock)
+		dcp->ext_idle_held = false;
+	dcp_fabric_pmp_resume(dcp);
+	dcp_enable_typec_work(dcp);
+	/* Observe future edges before sampling any edges lost in sleep. */
+	if (dcp->hdmi_hpd_irq)
+		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+	dcp_fabric_hdmi_converter_idle(dcp);
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -17286,10 +17322,15 @@ static int dcp_platform_suspend(struct device *dev)
 		return ret;
 	}
 	if (dcp->ext_idle_initialized) {
-		int idle_ret = dcp_ext_idle_suspend(dcp);
+		bool s2idle = pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+		int idle_ret = dcp_ext_idle_suspend_v27(dcp, s2idle);
 
 		if (idle_ret)
 			return idle_ret;
+		if (dcp->ext_idle_held) {
+			dcp_ext_idle_held_suspend(dcp);
+			return 0;
+		}
 	}
 	/*
 	 * A firmware-27 external display processor that none of the stops above took: a deep
@@ -17649,6 +17690,10 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_v27_sleep_resume(dcp);
 	if (dcp_v27_early_held(dcp))
 		return dcp_v27_early_resume(dcp);
+	if (dcp->ext_idle_held) {
+		dcp_ext_idle_held_resume(dcp);
+		return 0;
+	}
 
 	if (dcp->s2r_13_5_stopped) {
 		bool restarted = dcp_s2r_13_5_resume(dcp);
