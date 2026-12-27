@@ -3799,9 +3799,11 @@ static void ane_fw_debugfs(struct ane_fw_backend *b)
 /*
  * How long dynamic power gating stays off after the last EXECUTE, as on
  * H16: toggling it around every request costs the H17 engine about 70 us
- * (gate open plus gate close) of each back-to-back EXECUTE.
+ * (gate open plus gate close) of each back-to-back EXECUTE. 20 ms spans the
+ * idle gap between the requests of a 60 Hz stream and stays far below
+ * ANE_FW_AUTOSUSPEND_MS, after which the engine is powered off.
  */
-#define ANE_FW_GATE_HOLD_NS (2 * NSEC_PER_MSEC)
+#define ANE_FW_GATE_HOLD_NS (20 * NSEC_PER_MSEC)
 
 static int ane_fw_program_stage(struct ane_fw_backend *b)
 {
