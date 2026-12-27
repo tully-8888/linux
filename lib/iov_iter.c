@@ -370,7 +370,10 @@ size_t copy_page_to_iter(struct page *page, size_t offset, size_t bytes,
 	offset %= PAGE_SIZE;
 	while (1) {
 		void *kaddr = kmap_local_page(page);
-		size_t n = min(bytes, (size_t)PAGE_SIZE - offset);
+		size_t n = bytes;
+
+		if (folio_test_partial_kmap(page_folio(page)))
+			n = min(bytes, (size_t)PAGE_SIZE - offset);
 		n = _copy_to_iter(kaddr + offset, n, i);
 		kunmap_local(kaddr);
 		res += n;
